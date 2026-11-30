@@ -436,6 +436,21 @@ export async function runQueuedEnrichmentRuns(
   return { processed };
 }
 
+/** Aggregate eligible queue age; no workspace or contact identifiers. */
+export async function enrichmentBacklog(db: Db): Promise<{ count: number; age: number }> {
+  return db.transaction(async (tx) => {
+    await tx.exec("SET LOCAL statement_timeout = '3s'");
+    const row = await tx
+      .prepare(
+        `SELECT COUNT(*) AS count, COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at))),0) AS age
+       FROM enrichment_runs WHERE attempts < ?
+       AND (status='queued' OR (status='running' AND lease_until < NOW()))`
+      )
+      .get<{ count: string; age: string }>(MAX_ATTEMPTS);
+    return { count: Number(row?.count ?? 0), age: Math.max(0, Number(row?.age ?? 0)) };
+  });
+}
+
 async function claimRun(db: Db, now: Date): Promise<RunRow | null> {
   const row = await db
     .prepare(

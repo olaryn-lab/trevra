@@ -144,6 +144,36 @@ export function createOperationalTelemetry(base: string, ratio: number) {
     meter = metrics.getMeter('olaryn');
   const duration = meter.createHistogram('olaryn_operation_duration', { unit: 's' });
   const outcomes = meter.createCounter('olaryn_operation_outcomes');
+  const heartbeatGauge = meter.createGauge('olaryn_worker_heartbeat_timestamp', { unit: 's' });
+  const queueChecked = meter.createGauge('olaryn_queue_checked_timestamp', { unit: 's' });
+  const queueCount = meter.createGauge('olaryn_queue_backlog');
+  const queueAge = meter.createGauge('olaryn_queue_oldest_age', { unit: 's' });
+  const schedulerHealth = meter.createGauge('olaryn_worker_scheduler_healthy');
+  const schedulerChecked = meter.createGauge('olaryn_worker_scheduler_checked_timestamp', {
+    unit: 's'
+  });
+  function heartbeat() {
+    try {
+      heartbeatGauge.record(Date.now() / 1000, { service: 'trevra', instance, role: 'worker' });
+    } catch {}
+  }
+  function enrichmentSnapshot(count: number, age: number) {
+    if (!Number.isSafeInteger(count) || count < 0 || !Number.isFinite(age) || age < 0) return;
+    try {
+      const attrs = { service: 'trevra', instance, role: 'enrichment' };
+      queueCount.record(count, attrs);
+      queueAge.record(age, attrs);
+      queueChecked.record(Date.now() / 1000, attrs);
+    } catch {}
+  }
+  function schedulerSnapshot(healthy: boolean) {
+    try {
+      const attrs = { service: 'trevra', instance, role: 'linkedin' };
+      schedulerHealth.record(healthy ? 1 : 0, attrs);
+      schedulerChecked.record(Date.now() / 1000, attrs);
+    } catch {}
+  }
+
   const active = new AsyncLocalStorage<Span>();
   function begin(name: Operation, kind: SpanKind, root = false) {
     const parent = root ? undefined : active.getStore();
@@ -239,6 +269,9 @@ export function createOperationalTelemetry(base: string, ratio: number) {
     instance,
     middleware,
     observe,
+    heartbeat,
+    enrichmentSnapshot,
+    schedulerSnapshot,
     flush: () => Promise.all([metrics.forceFlush(), traces.forceFlush(), logs.forceFlush()]),
     shutdown: () => Promise.allSettled([metrics.shutdown(), traces.shutdown(), logs.shutdown()])
   };

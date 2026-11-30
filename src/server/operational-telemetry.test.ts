@@ -63,6 +63,9 @@ describe('content-free operational telemetry', () => {
       expect(response.status).toBe(503);
       await response.text();
       await t.observe('worker.campaign', async () => 42, true);
+      t.heartbeat();
+      t.enrichmentSnapshot(3, 900);
+      t.schedulerSnapshot(false);
       await t.flush();
       const spans = received
         .filter((x) => x.path === '/v1/traces')
@@ -90,6 +93,16 @@ describe('content-free operational telemetry', () => {
       ).toBe(true);
       expect(metrics.some((m: any) => m.name === 'olaryn_operation_duration')).toBe(true);
       expect(metrics.some((m: any) => m.name === 'olaryn_operation_outcomes')).toBe(true);
+      for (const name of [
+        'olaryn_worker_heartbeat_timestamp',
+        'olaryn_queue_checked_timestamp',
+        'olaryn_queue_backlog',
+        'olaryn_queue_oldest_age',
+        'olaryn_worker_scheduler_healthy',
+        'olaryn_worker_scheduler_checked_timestamp'
+      ]) {
+        expect(metrics.some((m: any) => m.name === name)).toBe(true);
+      }
       expect(JSON.stringify(received)).not.toContain('synthetic-private');
       expect(JSON.stringify(received)).not.toContain('11111111111111111111111111111111');
     } finally {

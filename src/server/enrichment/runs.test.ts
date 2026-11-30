@@ -13,6 +13,7 @@ import {
 } from './provider.js';
 import { listContacts, resolveContact, resolveExplicitAccount } from '../lead-capture/people.js';
 import {
+  enrichmentBacklog,
   enrichmentRunErrorMessage,
   listEnrichmentRuns,
   pruneEnrichmentHistory,
@@ -1190,5 +1191,34 @@ describe('enrichment runs', () => {
       )
       .run(WORKSPACE, run.id);
     expect((await listEnrichmentRuns(db, WORKSPACE))[0]?.skippedDomains).toBe(2);
+  });
+});
+
+describe('operator enrichment backlog', () => {
+  it('counts queued and expired leases but excludes active and exhausted work', async () => {
+    const baseline = await enrichmentBacklog(db);
+    const ready = await queue('ready-monitor', ['ready.example.com']);
+    const expired = await queue('expired-monitor', ['expired.example.com']);
+    const active = await queue('active-monitor', ['active.example.com']);
+    const exhausted = await queue('exhausted-monitor', ['exhausted.example.com']);
+    await db
+      .prepare(
+        "UPDATE enrichment_runs SET status='running', attempts=1, lease_until=NOW()-INTERVAL '1 minute' WHERE id=?"
+      )
+      .run(expired.run.id);
+    await db
+      .prepare(
+        "UPDATE enrichment_runs SET status='running', attempts=1, lease_until=NOW()+INTERVAL '1 hour' WHERE id=?"
+      )
+      .run(active.run.id);
+    await db.prepare('UPDATE enrichment_runs SET attempts=3 WHERE id=?').run(exhausted.run.id);
+    await db
+      .prepare(
+        "UPDATE enrichment_runs SET created_at=NOW()-INTERVAL '15 minutes' WHERE id IN (?,?)"
+      )
+      .run(ready.run.id, expired.run.id);
+    const backlog = await enrichmentBacklog(db);
+    expect(backlog.count).toBe(baseline.count + 2);
+    expect(backlog.age).toBeGreaterThanOrEqual(899);
   });
 });

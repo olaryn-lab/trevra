@@ -1,4 +1,5 @@
-import { observe, shutdownTelemetry } from '../server/operational-telemetry.js';
+import { enrichmentBacklog } from '../server/enrichment/runs.js';
+import { observe, shutdownTelemetry, telemetry } from '../server/operational-telemetry.js';
 import 'dotenv/config';
 import express from 'express';
 import { openDatabase } from '../server/db.js';
@@ -503,10 +504,43 @@ void billingCycle();
 const billingTimer = setInterval(() => void billingCycle(), BILLING_MAINTENANCE_MS);
 billingTimer.unref();
 
+// Independent heartbeat and bounded read-only queue measurement. A hung
+// query cannot stall the event-loop heartbeat; its snapshot becomes stale.
+const operational = telemetry();
+let healthSampling = false;
+async function sampleWorkerHealth() {
+  if (!operational || draining) return;
+  operational.heartbeat();
+  if (runtime.linkedinLocalWorker.enabled) {
+    const scheduler = linkedInSchedulerStatus(linkedinCycleHealth.snapshot(), {
+      now: new Date(),
+      startedAt: linkedinWorkerStartedAt,
+      intervalMs: runtime.automationIntervalMs,
+      enabled: true,
+      discoveryHealthy: linkedInWorkerHealth().discoveryHealthy
+    });
+    if (scheduler.state !== 'starting') operational.schedulerSnapshot(scheduler.healthy);
+  }
+  if (healthSampling) return;
+  healthSampling = true;
+  try {
+    const snapshot = await enrichmentBacklog(db);
+    operational.enrichmentSnapshot(snapshot.count, snapshot.age);
+  } catch {
+    // Preserve previous sample timestamp; absence is not an empty queue.
+  } finally {
+    healthSampling = false;
+  }
+}
+void sampleWorkerHealth();
+const operationalHealthTimer = setInterval(() => void sampleWorkerHealth(), 30_000);
+operationalHealthTimer.unref();
+
 async function shutdown(signal: string) {
   if (draining) return;
   draining = true;
   console.log(`${signal} received; draining worker`);
+  clearInterval(operationalHealthTimer);
   clearInterval(timer);
   clearInterval(linkedinMaintenanceTimer);
   clearInterval(linkedinPlanningTimer);
