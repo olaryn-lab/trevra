@@ -1,3 +1,4 @@
+import { observe } from './operational-telemetry.js';
 import 'dotenv/config';
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
@@ -62,24 +63,24 @@ export class Db {
       get: async <T extends QueryResultRow = QueryResultRow>(
         ...params: unknown[]
       ): Promise<T | undefined> => {
-        const result = await this.queryable.query<T>(text, params);
+        const result = await observe('db.query', () => this.queryable.query<T>(text, params));
         return result.rows[0];
       },
       all: async <T extends QueryResultRow = QueryResultRow>(
         ...params: unknown[]
       ): Promise<T[]> => {
-        const result = await this.queryable.query<T>(text, params);
+        const result = await observe('db.query', () => this.queryable.query<T>(text, params));
         return result.rows;
       },
       run: async (...params: unknown[]): Promise<{ changes: number }> => {
-        const result = await this.queryable.query(text, params);
+        const result = await observe('db.query', () => this.queryable.query(text, params));
         return { changes: result.rowCount ?? 0 };
       }
     };
   }
 
   async exec(sql: string): Promise<void> {
-    await this.queryable.query(sql);
+    await observe('db.query', () => this.queryable.query(sql));
   }
 
   /** Reuse an existing transaction without opening a nested PostgreSQL BEGIN.

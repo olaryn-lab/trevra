@@ -401,3 +401,28 @@ DELETE /api/policies/:id
 ```
 
 Agent equivalents live under `/api/agent` and deliberately omit approval and execution.
+
+### Olaryn operational observability
+
+Trevra's API and worker can opt in to centralized metrics, logs and traces
+with `OLARYN_OTLP_LOCAL_ENDPOINT=http://127.0.0.1:14318` and optionally
+`OLARYN_TRACE_SAMPLE_RATIO=0.1`. The endpoint must be a trusted loopback
+HTTP receiver reachable from the actual process namespace. Unset the
+endpoint to disable; never publish the receiver publicly. Metrics export
+every 30 seconds independently of trace sampling. Each process has a
+random instance identity and each span/log queue is limited to 1024.
+The fixed operation vocabulary covers API handler groups, shared Db
+prepare/exec query duration (including pool wait for pooled calls),
+selected automation/playbook/agent/campaign/outbound/deliverability/
+enrichment/billing worker operations, connected email execution,
+transactional SMTP and Nango connect/sync. It does not cover all direct
+database calls, Temporal activity handlers, provider internals or
+cross-service propagation. Worker completions may include internally
+handled failures; connected email execution includes preflight refusals
+and is not a confirmed-delivery count. Existing ledger and provider
+outcome records remain authoritative. No email addresses, contents,
+workspace IDs, SQL text, parameters, credentials or exception text are
+exported. Public trace headers are ignored. Local qualification used
+synthetic HTTP and worker operations plus PostgreSQL-backed regression
+tests, not live email or OAuth calls. Production remote transport,
+overhead, outages and deployment remain unqualified.

@@ -1,3 +1,4 @@
+import { observe } from './operational-telemetry.js';
 import { createHash } from 'node:crypto';
 import { Nango } from '@nangohq/node';
 import { z, ZodError } from 'zod/v3';
@@ -315,15 +316,20 @@ export async function createNangoConnectSession(input: {
       ? input.allowedIntegrations.filter((integration) => supported.has(integration))
       : [...supported];
   if (allowed.length === 0) throw new Error('No supported integrations were requested.');
-  const result = await nango.createConnectSession({
-    allowed_integrations: allowed,
-    tags: {
-      end_user_id: input.userId,
-      end_user_email: input.userEmail,
-      organization_id: input.workspaceId,
-      end_user_display_name: input.userEmail
-    }
-  });
+  const result = await observe(
+    'integration.connect',
+    () =>
+      nango.createConnectSession({
+        allowed_integrations: allowed,
+        tags: {
+          end_user_id: input.userId,
+          end_user_email: input.userEmail,
+          organization_id: input.workspaceId,
+          end_user_display_name: input.userEmail
+        }
+      }),
+    true
+  );
   return {
     ...result.data,
     browser_host: process.env.NANGO_PUBLIC_SERVER_URL ?? process.env.NANGO_HOST
@@ -622,10 +628,15 @@ export async function triggerConnectionSync(
   if (!connection) throw new Error('Live connection not found');
   const syncNames = syncNamesForProvider(String(connection.provider));
   if (syncNames.length === 0) throw new Error('No sync functions configured for this provider');
-  await getNango().triggerSync(
-    String(connection.provider_config_key),
-    syncNames,
-    String(connection.external_connection_id)
+  await observe(
+    'integration.sync',
+    () =>
+      getNango().triggerSync(
+        String(connection.provider_config_key),
+        syncNames,
+        String(connection.external_connection_id)
+      ),
+    true
   );
 }
 
@@ -716,6 +727,18 @@ async function assertCampaignEmailClaimCurrent(
 }
 
 export async function executeConnectedAction(
+  db: Db,
+  workspaceId: string,
+  action: Record<string, unknown>
+): Promise<{ provider: string; externalRef: string }> {
+  return observe(
+    'email.delivery',
+    () => executeConnectedActionInternal(db, workspaceId, action),
+    true
+  );
+}
+
+async function executeConnectedActionInternal(
   db: Db,
   workspaceId: string,
   action: Record<string, unknown>

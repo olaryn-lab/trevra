@@ -234,3 +234,21 @@ The 46-capability registry remains **incomplete**: a passing fixture-based suite
 - [ ] Client and server agree; errors/suppression/uncertain states tested; negative tests prevent prohibited effects.
 - [ ] Screens and relevant documentation updated; recheck all 46 capability rows against actual code.
 - [ ] Mark explicit remaining parity gaps and platform constraints rather than calling an incomplete release complete.
+
+### 2026-11-30 — operational observability (TRV-004, TRV-020)
+
+Added opt-in, content-free operation metrics and traces around the existing
+connected email execution boundary, transactional SMTP sends, Nango connect
+and sync requests, and campaign/automation worker operations. This is
+diagnostic instrumentation, not a change to sender selection, consent,
+suppression, capacity, pacing, provider authentication or delivery semantics.
+An operation completion is not evidence of provider acceptance or confirmed
+delivery. Existing TRV task statuses and release requirements remain
+unchanged; this work does not certify live campaign parity.
+
+Evidence: src/server/operational-telemetry.test.ts, the PostgreSQL-backed
+integration-service, Zoho send, database, automation and worker regression
+tests (85 tests passed), plus isolated OTLP fixtures whose campaign,
+email and worker measurements were retrieved from Prometheus and whose
+correlated logs/traces were retrieved from Loki/Tempo. No customer email
+or live provider credentials were used.

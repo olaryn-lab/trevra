@@ -1,3 +1,4 @@
+import { observe, shutdownTelemetry } from '../server/operational-telemetry.js';
 import 'dotenv/config';
 import express from 'express';
 import { openDatabase } from '../server/db.js';
@@ -171,9 +172,9 @@ async function cycle(): Promise<void> {
   }
   try {
     await Promise.all([
-      runAllAutomationCycles(db),
-      runReadyPlaybooks(db),
-      runDueAgentSchedules(db),
+      observe('worker.automation', () => runAllAutomationCycles(db), true),
+      observe('worker.playbook', () => runReadyPlaybooks(db), true),
+      observe('worker.agent', () => runDueAgentSchedules(db), true),
       runDueResearchSources(db),
       runDueBrandWatches(db),
       pruneCitationSamples(db),
@@ -221,7 +222,7 @@ async function linkedinPlanningCycle(): Promise<void> {
       for (const workspaceId of workspaces) {
         if (draining) break;
         if (allowSeat && !(await allowSeat({ workspaceId }))) continue;
-        await runLinkedInCampaignTick(db, workspaceId);
+        await observe('worker.campaign', () => runLinkedInCampaignTick(db, workspaceId), true);
       }
     });
   } catch (error) {
@@ -236,12 +237,17 @@ async function linkedinOutboundCycle(): Promise<void> {
       const allowSeat = hostedSeatFilter(db);
       await withLinkedInBrowser(async () => {
         if (draining) return;
-        await runDueLinkedInActions(db, runtime.linkedinLocalWorker, {
-          shard: linkedinShard,
-          workerId: linkedinWorkerId,
-          concurrency: seatConcurrencyForConfig(runtime.linkedinLocalWorker, true),
-          ...(allowSeat ? { allowSeat } : {})
-        });
+        await observe(
+          'worker.outbound',
+          () =>
+            runDueLinkedInActions(db, runtime.linkedinLocalWorker, {
+              shard: linkedinShard,
+              workerId: linkedinWorkerId,
+              concurrency: seatConcurrencyForConfig(runtime.linkedinLocalWorker, true),
+              ...(allowSeat ? { allowSeat } : {})
+            }),
+          true
+        );
       });
     });
   } catch (error) {
@@ -430,7 +436,11 @@ async function emailDeliverabilityCycle(): Promise<void> {
   if (emailDeliverabilityRunning || draining) return;
   emailDeliverabilityRunning = true;
   try {
-    await refreshDueEmailDeliverability(db, { shouldStop: () => draining });
+    await observe(
+      'worker.deliverability',
+      () => refreshDueEmailDeliverability(db, { shouldStop: () => draining }),
+      true
+    );
   } catch (error) {
     console.error('Worker email deliverability cycle failed', error);
   } finally {
@@ -453,7 +463,11 @@ async function enrichmentCycle(): Promise<void> {
   if (enrichmentRunning || draining) return;
   enrichmentRunning = true;
   try {
-    await runQueuedEnrichmentRuns(db, { shouldStop: () => draining });
+    await observe(
+      'worker.enrichment',
+      () => runQueuedEnrichmentRuns(db, { shouldStop: () => draining }),
+      true
+    );
   } catch (error) {
     console.error('Worker enrichment cycle failed', error);
   } finally {
@@ -472,7 +486,11 @@ async function billingCycle(): Promise<void> {
   if (billingRunning || draining) return;
   billingRunning = true;
   try {
-    const result = await runBillingMaintenance(db, { shouldStop: () => draining });
+    const result = await observe(
+      'worker.billing',
+      () => runBillingMaintenance(db, { shouldStop: () => draining }),
+      true
+    );
     if (result.errors.length > 0)
       console.error('Worker billing maintenance step failed', result.errors);
   } catch (error) {
@@ -530,6 +548,7 @@ async function shutdown(signal: string) {
   // the next worker on this host needs it to say.
   await closeLinkedInBrowser();
   await db.close();
+  await shutdownTelemetry();
   process.exit(0);
 }
 process.on('SIGINT', () => void shutdown('SIGINT'));
