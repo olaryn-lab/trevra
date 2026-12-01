@@ -26,6 +26,7 @@ import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { OTLPLogExporter } from '@opentelemetry/exporter-logs-otlp-http';
 import { OTLPMetricExporter } from '@opentelemetry/exporter-metrics-otlp-http';
 import type { RequestHandler } from 'express';
+import { signAuthwardTrace } from './trusted-trace.js';
 
 const buckets = [0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3, 0.5, 0.75, 1, 2, 5, 10, 30, 60];
 type Operation =
@@ -34,6 +35,7 @@ type Operation =
   | 'http.campaign'
   | 'http.integration'
   | 'http.webhook'
+  | 'oauth.token'
   | 'db.query'
   | 'worker.automation'
   | 'worker.playbook'
@@ -234,6 +236,25 @@ export function createOperationalTelemetry(base: string, ratio: number) {
       finish(name, start, span, outcome, emit);
     }
   }
+  async function authwardToken<T>(
+    endpoint: string,
+    issuer: string,
+    work: (headers?: Record<string, string>) => Promise<T>
+  ): Promise<T> {
+    if (!active.getStore()) return work();
+    const start = performance.now(),
+      span = begin('oauth.token', SpanKind.CLIENT);
+    let outcome: Outcome = 'error';
+    try {
+      const value = await work(
+        span?.isRecording() ? signAuthwardTrace(endpoint, issuer, span.spanContext()) : undefined
+      );
+      outcome = 'ok';
+      return value;
+    } finally {
+      finish('oauth.token', start, span, outcome, false);
+    }
+  }
   const middleware: RequestHandler = (req, res, next) => {
     const name = classify(req.path);
     if (!name) {
@@ -269,6 +290,7 @@ export function createOperationalTelemetry(base: string, ratio: number) {
     instance,
     middleware,
     observe,
+    authwardToken,
     heartbeat,
     enrichmentSnapshot,
     schedulerSnapshot,
@@ -293,6 +315,13 @@ export function telemetry() {
 }
 export function observe<T>(name: Operation, work: () => Promise<T>, emit = false): Promise<T> {
   return telemetry()?.observe(name, work, emit) ?? work();
+}
+export function observeAuthwardToken<T>(
+  endpoint: string,
+  issuer: string,
+  work: (headers?: Record<string, string>) => Promise<T>
+): Promise<T> {
+  return telemetry()?.authwardToken(endpoint, issuer, work) ?? work();
 }
 export async function shutdownTelemetry() {
   if (runtime)

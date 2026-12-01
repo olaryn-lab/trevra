@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { refreshAccessToken } from 'better-auth/oauth2';
+import * as operational from './operational-telemetry.js';
 import { authwardTokenErrorCode, exchangeAuthwardCode } from './authward-token.js';
 
 const issuer = 'https://auth.example.test/api/auth';
@@ -95,6 +96,42 @@ describe('Trevra OAuth code exchange', () => {
     expect(spy).toHaveBeenCalledTimes(2);
   });
 
+  it('passes diagnostic headers only to the token exchange and refuses redirects', async () => {
+    const header = 'synthetic-signed-context';
+    const observe = vi
+      .spyOn(operational, 'observeAuthwardToken')
+      .mockImplementation((_endpoint, _issuer, work) => work({ 'X-Olaryn-Trace': header }));
+    const requests: { url: string; init?: RequestInit }[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        requests.push({ url: String(input), init });
+        return String(input).endsWith('openid-configuration')
+          ? json({ token_endpoint: endpoint })
+          : new Response(null, {
+              status: 302,
+              headers: { location: 'https://other.example.test/token' }
+            });
+      })
+    );
+    try {
+      await expect(
+        exchangeAuthwardCode(
+          issuer,
+          'trevra-web',
+          'secret',
+          { code: 'code', redirectURI: internalCallback },
+          callback
+        )
+      ).rejects.toThrow(/token exchange failed/);
+      expect(requests).toHaveLength(2);
+      expect(new Headers(requests[0].init?.headers).has('x-olaryn-trace')).toBe(false);
+      expect(new Headers(requests[1].init?.headers).get('x-olaryn-trace')).toBe(header);
+      expect(requests[1].init?.redirect).toBe('manual');
+    } finally {
+      observe.mockRestore();
+    }
+  });
   it('rejects cross-origin token endpoints before sending credentials', async () => {
     const spy = vi.fn(async () =>
       json({ token_endpoint: 'https://other.example.test/oauth2/token' })

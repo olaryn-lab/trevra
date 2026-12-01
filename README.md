@@ -426,3 +426,11 @@ exported. Public trace headers are ignored. Local qualification used
 synthetic HTTP and worker operations plus PostgreSQL-backed regression
 tests, not live email or OAuth calls. Production remote transport,
 overhead, outages and deployment remain unqualified.
+
+Optional signed Authward OAuth diagnostics: provision a distinct environment
+key through OpenBao, mount it as a protected file, and configure
+`OLARYN_AUTHWARD_TRACE_ORIGIN` (exact HTTPS origin) and
+`OLARYN_AUTHWARD_TRACE_KEY_FILE` (file path). Authward must configure the
+matching Trevra-specific receiver key. Only the sampled authorization-code
+token exchange is signed; discovery and redirects never receive the context.
+This does not change authentication or authorize requests.

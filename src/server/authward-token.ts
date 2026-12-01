@@ -1,4 +1,5 @@
 import { validateAuthorizationCode } from 'better-auth/oauth2';
+import { observeAuthwardToken } from './operational-telemetry.js';
 
 /** OAuth protocol errors are identified by their JSON error field, not HTTP status. */
 export function authwardTokenErrorCode(error: unknown): string | null {
@@ -30,19 +31,22 @@ export async function exchangeAuthwardCode(
   }
 
   try {
-    return await validateAuthorizationCode({
-      code: data.code,
-      codeVerifier: data.codeVerifier,
-      // Better Auth 1.7 passes its INTERNAL /callback/authward route here.
-      // Authward bound the code to our explicitly registered, legacy
-      // /oauth2/callback/authward URI during authorization. Token exchange
-      // MUST use that same original URI or Authward returns invalid_grant.
-      redirectURI: registeredRedirectURI,
-      options: { clientId, clientSecret, redirectURI: registeredRedirectURI },
-      tokenEndpoint: tokenEndpoint.toString(),
-      authentication: 'basic',
-      additionalParams: { resource: 'https://api.usetrevra.com' }
-    });
+    return await observeAuthwardToken(tokenEndpoint.toString(), issuer, (headers) =>
+      validateAuthorizationCode({
+        code: data.code,
+        codeVerifier: data.codeVerifier,
+        // Better Auth 1.7 passes its INTERNAL /callback/authward route here.
+        // Authward bound the code to our explicitly registered, legacy
+        // /oauth2/callback/authward URI during authorization. Token exchange
+        // MUST use that same original URI or Authward returns invalid_grant.
+        redirectURI: registeredRedirectURI,
+        options: { clientId, clientSecret, redirectURI: registeredRedirectURI },
+        tokenEndpoint: tokenEndpoint.toString(),
+        authentication: 'basic',
+        headers,
+        additionalParams: { resource: 'https://api.usetrevra.com' }
+      })
+    );
   } catch (error) {
     switch (authwardTokenErrorCode(error)) {
       case 'invalid_client':
