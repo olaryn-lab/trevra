@@ -1222,3 +1222,71 @@ describe('operator enrichment backlog', () => {
     expect(backlog.age).toBeGreaterThanOrEqual(899);
   });
 });
+
+it('persists the original enrichment trace across duplicate approval and a retried attempt', async () => {
+  const { traceFixture } = await import('../../../test-support/run-trace.js');
+  const f = await traceFixture();
+  try {
+    const first = await f.t.observe('http.api', () => queue('trace-enrichment-key', ['acme.com']));
+    const row = await db
+      .prepare('SELECT envelope FROM enrichment_run_diagnostics WHERE run_id=?')
+      .get<{ envelope: string }>(first.run.id);
+    expect(row?.envelope).toBeDefined();
+    const again = await f.t.observe('http.api', () => queue('trace-enrichment-key', ['acme.com']));
+    expect(again.duplicate).toBe(true);
+    expect(
+      await db
+        .prepare('SELECT envelope FROM enrichment_run_diagnostics WHERE run_id=?')
+        .get(first.run.id)
+    ).toEqual(row);
+    const script: FakeScript = { failSearchFor: { 'acme.com': 'rate_limited' } };
+    const hunter = fakeHunter(script);
+    await runQueuedEnrichmentRuns(db, { now: NOW, providerFor: hunter.providerFor });
+    expect((await runRow(first.run.id))?.status).toBe('queued');
+    script.failSearchFor = {};
+    await runQueuedEnrichmentRuns(db, { now: NOW, providerFor: hunter.providerFor });
+    expect((await runRow(first.run.id))?.status).toBe('completed');
+    const spans = await f.spans();
+    const dispatch = spans.find((s: any) => s.name === 'workflow.dispatch');
+    const consumers = spans.filter((s: any) => s.name === 'worker.enrichment.run');
+    expect(consumers).toHaveLength(2);
+    expect(
+      consumers.every(
+        (s: any) =>
+          s.kind === 5 && s.parentSpanId === dispatch.spanId && s.traceId === dispatch.traceId
+      )
+    ).toBe(true);
+    expect(new Set(consumers.map((s: any) => s.spanId)).size).toBe(2);
+    expect(JSON.stringify(first)).not.toContain(row!.envelope);
+    expect(JSON.stringify(f.received)).not.toContain(row!.envelope);
+    expect(JSON.stringify(f.received)).not.toContain('acme.com');
+    await db.prepare('DELETE FROM enrichment_runs WHERE id=?').run(first.run.id);
+    expect(
+      await db
+        .prepare('SELECT envelope FROM enrichment_run_diagnostics WHERE run_id=?')
+        .get(first.run.id)
+    ).toBeUndefined();
+  } finally {
+    await f.close();
+  }
+});
+
+it('diagnostic storage failure cannot roll back a valid enrichment approval', async () => {
+  const { traceFixture } = await import('../../../test-support/run-trace.js');
+  const f = await traceFixture();
+  await db.exec('ALTER TABLE enrichment_run_diagnostics RENAME TO test_unavailable_diagnostics');
+  try {
+    const first = await f.t.observe('http.api', () => queue('trace-savepoint-key', ['acme.com']));
+    expect(first.duplicate).toBe(false);
+    expect((await runRow(first.run.id))?.status).toBe('queued');
+    await runQueuedEnrichmentRuns(db, { now: NOW, providerFor: fakeHunter({}).providerFor });
+    expect((await runRow(first.run.id))?.status).toBe('completed');
+    const spans = await f.spans();
+    const worker = spans.find((s: any) => s.name === 'worker.enrichment.run');
+    expect(worker).toBeDefined();
+    expect(worker.parentSpanId).toBeFalsy();
+  } finally {
+    await db.exec('ALTER TABLE test_unavailable_diagnostics RENAME TO enrichment_run_diagnostics');
+    await f.close();
+  }
+});

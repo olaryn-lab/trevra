@@ -1,4 +1,5 @@
 import { id, type Db } from '../db.js';
+import { observeRun, persistRunTrace } from '../run-trace.js';
 import { appendDomainEvent } from '../control-plane/events.js';
 import { resolveContact, resolveExplicitAccount } from '../lead-capture/people.js';
 import { LeadCaptureError } from '../lead-capture/types.js';
@@ -376,6 +377,7 @@ export async function queueEnrichmentRun(
         now.toISOString()
       );
     if (!row) throw new Error('Enrichment run could not be queued');
+    await persistRunTrace(tx, 'enrichment', input.workspaceId, row.id);
     await appendDomainEvent(tx, {
       workspaceId: input.workspaceId,
       streamType: 'enrichment_run',
@@ -430,7 +432,23 @@ export async function runQueuedEnrichmentRuns(
     if (shouldStop()) break;
     const run = await claimRun(db, now);
     if (!run) break;
-    await executeRun(db, run, providerFor, shouldStop, clock);
+    await observeRun(
+      db,
+      'enrichment',
+      run.workspace_id,
+      run.id,
+      () => executeRun(db, run, providerFor, shouldStop, clock),
+      async () => {
+        // Read only the persisted outcome of this attempt, never outreach data.
+        const state = await db
+          .prepare(
+            'SELECT status FROM enrichment_runs WHERE id=? AND workspace_id=? AND attempts=?'
+          )
+          .get<{ status: string }>(run.id, run.workspace_id, run.attempts);
+        return state?.status === 'failed';
+      },
+      run.attempts
+    );
     processed += 1;
   }
   return { processed };

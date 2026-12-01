@@ -13,8 +13,8 @@ export async function startTemporalWorker(db: Db): Promise<{ shutdown(): Promise
     workflowsPath: fileURLToPath(new URL(source, import.meta.url)),
     activities: {
       advancePlaybook: async (input: { workspaceId: string; runId: string }) => {
-        const { advancePlaybookRun } = await import('../playbooks/engine.js');
-        const run = await advancePlaybookRun(db, input.workspaceId, input.runId);
+        const { advanceBackgroundPlaybookRun } = await import('../playbooks/engine.js');
+        const run = await advanceBackgroundPlaybookRun(db, input.workspaceId, input.runId);
         return { status: run.status };
       }
     }

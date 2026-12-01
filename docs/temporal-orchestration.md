@@ -44,3 +44,26 @@ Terraform provisions two Cloud Run services from the same image:
 - `trevra-worker`: internal-only, always-on worker with idle CPU disabled.
 
 The worker command is `node dist-server/worker/index.js`. It owns Temporal polling, PostgreSQL fallback workflows, standing automation, and commercial projection updates.
+
+## Optional operational trace handoff
+
+Both PostgreSQL polling and Temporal's advancePlaybook activity recover the
+same signed diagnostic context from the authoritative playbook run. Migration
+170 creates private per-run sidecar tables for playbooks and enrichment.
+Enable local OTLP and mount a distinct 32-byte OpenBao diagnostic key (64
+lowercase hexadecimal characters) into the API and worker processes; configure
+`OLARYN_RUN_TRACE_KEY_FILE` to point to that protected file. No Temporal
+workflow inputs, retry policies, task queues or signal contracts change.
+
+Only new sampled admissions get a signed context. It is bound to the run
+kind, workspace and run ID, and expires after 24 hours. Enrichment duplicate
+approvals and retried attempts keep the original context; diagnostic lookup
+checks the current attempt. Missing/invalid context produces independent
+execution spans; a failed optional diagnostic write is rolled back to a
+savepoint. Run deletion cascades to the sidecar. Signed context is never
+included in public run projections, workflow payloads or telemetry
+attributes. Each background execution is recorded separately as
+`worker.playbook.run` or `worker.enrichment.run`, distinct from the existing
+sweep-level operations. Synchronous playbook steps retain their existing
+request context. Campaign planner and external worker propagation are
+separate follow-up work.

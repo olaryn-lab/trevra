@@ -7,7 +7,8 @@ import {
   SpanKind,
   SpanStatusCode,
   TraceFlags,
-  type Span
+  type Span,
+  type SpanContext
 } from '@opentelemetry/api';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import {
@@ -38,6 +39,9 @@ type Operation =
   | 'oauth.token'
   | 'db.query'
   | 'worker.automation'
+  | 'workflow.dispatch'
+  | 'worker.playbook.run'
+  | 'worker.enrichment.run'
   | 'worker.playbook'
   | 'worker.agent'
   | 'worker.campaign'
@@ -177,13 +181,17 @@ export function createOperationalTelemetry(base: string, ratio: number) {
   }
 
   const active = new AsyncLocalStorage<Span>();
-  function begin(name: Operation, kind: SpanKind, root = false) {
+  function begin(name: Operation, kind: SpanKind, root = false, remote?: SpanContext) {
     const parent = root ? undefined : active.getStore();
     try {
       return tracer.startSpan(
         name,
         { kind },
-        parent ? trace.setSpan(ROOT_CONTEXT, parent) : ROOT_CONTEXT
+        remote
+          ? trace.setSpanContext(ROOT_CONTEXT, remote)
+          : parent
+            ? trace.setSpan(ROOT_CONTEXT, parent)
+            : ROOT_CONTEXT
       );
     } catch {
       return undefined;
@@ -234,6 +242,42 @@ export function createOperationalTelemetry(base: string, ratio: number) {
       return result;
     } finally {
       finish(name, start, span, outcome, emit);
+    }
+  }
+  function activeContext(): SpanContext | undefined {
+    const span = active.getStore();
+    return span?.isRecording() ? span.spanContext() : undefined;
+  }
+  async function observeDispatch<T>(work: () => Promise<T>): Promise<T> {
+    const start = performance.now(),
+      span = begin('workflow.dispatch', SpanKind.PRODUCER);
+    let outcome: Outcome = 'error';
+    try {
+      const result = span ? await active.run(span, work) : await work();
+      outcome = 'ok';
+      return result;
+    } finally {
+      finish('workflow.dispatch', start, span, outcome, false);
+    }
+  }
+  async function observeConsumer<T>(
+    name: 'worker.playbook.run' | 'worker.enrichment.run',
+    parent: SpanContext | undefined,
+    work: () => Promise<T>,
+    resultFailed?: (result: T) => boolean | Promise<boolean>
+  ): Promise<T> {
+    const start = performance.now(),
+      span = begin(name, SpanKind.CONSUMER, true, parent);
+    let outcome: Outcome = 'error';
+    try {
+      const result = span ? await active.run(span, work) : await work();
+      outcome = 'ok';
+      try {
+        if (await resultFailed?.(result)) outcome = 'error';
+      } catch {}
+      return result;
+    } finally {
+      finish(name, start, span, outcome, true);
     }
   }
   async function authwardToken<T>(
@@ -291,6 +335,9 @@ export function createOperationalTelemetry(base: string, ratio: number) {
     middleware,
     observe,
     authwardToken,
+    activeContext,
+    observeDispatch,
+    observeConsumer,
     heartbeat,
     enrichmentSnapshot,
     schedulerSnapshot,
