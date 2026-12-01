@@ -45,6 +45,8 @@ type Operation =
   | 'worker.playbook'
   | 'worker.agent'
   | 'worker.campaign'
+  | 'worker.campaign.plan'
+  | 'worker.campaign.channel'
   | 'worker.outbound'
   | 'worker.enrichment'
   | 'worker.billing'
@@ -261,7 +263,11 @@ export function createOperationalTelemetry(base: string, ratio: number) {
     }
   }
   async function observeConsumer<T>(
-    name: 'worker.playbook.run' | 'worker.enrichment.run',
+    name:
+      | 'worker.playbook.run'
+      | 'worker.enrichment.run'
+      | 'worker.campaign.plan'
+      | 'worker.campaign.channel',
     parent: SpanContext | undefined,
     work: () => Promise<T>,
     resultFailed?: (result: T) => boolean | Promise<boolean>

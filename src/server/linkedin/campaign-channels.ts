@@ -1,3 +1,4 @@
+import { observeCampaign } from '../campaign-trace.js';
 import { createHash } from 'node:crypto';
 import { id, type Db } from '../db.js';
 import { createHunterProvider } from '../enrichment/hunter.js';
@@ -1016,83 +1017,94 @@ export async function runCampaignChannelActions(
     const row = await claimNext(db, workspaceId, now);
     if (!row) break;
     result.claimed += 1;
-    const payload = objectOf(row.payload_json);
-    try {
-      if (row.kind === 'email') {
-        // The planner pins the selected sending mailbox. Do not silently pick
-        // a different sender on retry or after a campaign configuration edit.
-        // An absent binding remains held by campaignEmailSenderReady.
-        const mailbox = await mailboxMaySend(db, workspaceId, row.connection_id, now);
-        if (!mailbox.allowed) {
-          await db
-            .prepare(
-              `UPDATE linkedin_campaign_channel_actions SET status='planned',claimed_at=NULL,planned_for=?::timestamptz,updated_at=?::timestamptz
-               WHERE id=? AND workspace_id=?`
-            )
-            .run(
-              (mailbox.nextAt ?? new Date(now.getTime() + 30 * 60_000)).toISOString(),
-              now.toISOString(),
-              row.id,
-              workspaceId
-            );
-          continue;
-        }
-      }
-
-      // The member may have replied, been skipped, branched, paused, or been ended
-      // after this row was claimed. Re-read the authoritative campaign/member
-      // cursor immediately before the external side effect.
-      if (!(await claimedChannelActionStillCurrent(db, row))) {
-        await retireStaleChannelClaim(db, row, now);
-        continue;
-      }
-
-      const outcome =
-        row.kind === 'email'
-          ? await executeEmail(db, row, payload, now)
-          : await executeFindEmail(db, row, payload, now);
-      await settleSuccess(db, row, outcome, now);
-
-      if (row.kind === 'email') {
-        // Conversation projection is derived state. A projection failure must
-        // never rewrite a provider-confirmed send into a failed/unknown send.
+    const failuresBefore = result.failed + result.unknown;
+    await observeCampaign(
+      db,
+      workspaceId,
+      row.campaign_id,
+      'channel',
+      async () => {
+        const payload = objectOf(row.payload_json);
         try {
-          await projectCampaignEmailDelivery(db, workspaceId, row.id, now);
-        } catch {
-          /* next reconciliation/backfill may safely retry this idempotent projection */
+          if (row.kind === 'email') {
+            // The planner pins the selected sending mailbox. Do not silently pick
+            // a different sender on retry or after a campaign configuration edit.
+            // An absent binding remains held by campaignEmailSenderReady.
+            const mailbox = await mailboxMaySend(db, workspaceId, row.connection_id, now);
+            if (!mailbox.allowed) {
+              await db
+                .prepare(
+                  `UPDATE linkedin_campaign_channel_actions SET status='planned',claimed_at=NULL,planned_for=?::timestamptz,updated_at=?::timestamptz
+               WHERE id=? AND workspace_id=?`
+                )
+                .run(
+                  (mailbox.nextAt ?? new Date(now.getTime() + 30 * 60_000)).toISOString(),
+                  now.toISOString(),
+                  row.id,
+                  workspaceId
+                );
+              return;
+            }
+          }
+
+          // The member may have replied, been skipped, branched, paused, or been ended
+          // after this row was claimed. Re-read the authoritative campaign/member
+          // cursor immediately before the external side effect.
+          if (!(await claimedChannelActionStillCurrent(db, row))) {
+            await retireStaleChannelClaim(db, row, now);
+            return;
+          }
+
+          const outcome =
+            row.kind === 'email'
+              ? await executeEmail(db, row, payload, now)
+              : await executeFindEmail(db, row, payload, now);
+          await settleSuccess(db, row, outcome, now);
+
+          if (row.kind === 'email') {
+            // Conversation projection is derived state. A projection failure must
+            // never rewrite a provider-confirmed send into a failed/unknown send.
+            try {
+              await projectCampaignEmailDelivery(db, workspaceId, row.id, now);
+            } catch {
+              /* next reconciliation/backfill may safely retry this idempotent projection */
+            }
+          }
+          result.sent += 1;
+        } catch (error) {
+          if (error instanceof CampaignEmailSendRefusal && row.kind === 'email') {
+            if (error.scope === 'recipient') {
+              await skipBlockedCampaignRecipient(
+                db,
+                row,
+                new CampaignEmailRecipientBlocked(error.message),
+                now
+              );
+            } else {
+              await holdCampaignEmailSetup(db, row, new CampaignEmailSetupHold(error.message), now);
+            }
+            return;
+          }
+          if (error instanceof CampaignEmailRecipientBlocked) {
+            await skipBlockedCampaignRecipient(db, row, error, now);
+            return;
+          }
+          if (error instanceof CampaignEmailPolicyHold) {
+            await holdCampaignEmailSetup(db, row, error, now);
+            return;
+          }
+          if (error instanceof CampaignEmailSetupHold) {
+            await holdCampaignEmailSetup(db, row, error, now, true);
+            return;
+          }
+          const status = await settleFailure(db, row, error, now);
+          if (status === 'failed') result.failed += 1;
+          else result.unknown += 1;
         }
-      }
-      result.sent += 1;
-    } catch (error) {
-      if (error instanceof CampaignEmailSendRefusal && row.kind === 'email') {
-        if (error.scope === 'recipient') {
-          await skipBlockedCampaignRecipient(
-            db,
-            row,
-            new CampaignEmailRecipientBlocked(error.message),
-            now
-          );
-        } else {
-          await holdCampaignEmailSetup(db, row, new CampaignEmailSetupHold(error.message), now);
-        }
-        continue;
-      }
-      if (error instanceof CampaignEmailRecipientBlocked) {
-        await skipBlockedCampaignRecipient(db, row, error, now);
-        continue;
-      }
-      if (error instanceof CampaignEmailPolicyHold) {
-        await holdCampaignEmailSetup(db, row, error, now);
-        continue;
-      }
-      if (error instanceof CampaignEmailSetupHold) {
-        await holdCampaignEmailSetup(db, row, error, now, true);
-        continue;
-      }
-      const status = await settleFailure(db, row, error, now);
-      if (status === 'failed') result.failed += 1;
-      else result.unknown += 1;
-    }
+      },
+      { id: row.id, attempt: row.attempt_count },
+      () => result.failed + result.unknown > failuresBefore
+    );
   }
   return result;
 }

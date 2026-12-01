@@ -6,6 +6,7 @@ import type { Db } from './db.js';
 import { telemetry } from './operational-telemetry.js';
 
 export type RunKind = 'playbook' | 'enrichment';
+type DiagnosticKind = RunKind | 'campaign';
 const tables = {
   playbook: ['playbook_runs', 'playbook_run_diagnostics'],
   enrichment: ['enrichment_runs', 'enrichment_run_diagnostics']
@@ -34,7 +35,7 @@ function key(): Buffer | undefined {
 
 function signature(
   secret: Buffer,
-  kind: RunKind,
+  kind: DiagnosticKind,
   workspace: string,
   run: string,
   unsigned: string
@@ -45,7 +46,7 @@ function signature(
 }
 
 export function signRun(
-  kind: RunKind,
+  kind: DiagnosticKind,
   workspace: string,
   run: string,
   ctx: SpanContext,
@@ -68,7 +69,7 @@ export function signRun(
 }
 
 export function verifyRun(
-  kind: RunKind,
+  kind: DiagnosticKind,
   workspace: string,
   run: string,
   envelope: unknown,
