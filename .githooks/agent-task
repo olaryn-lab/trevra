@@ -1,8 +1,8 @@
 #!/bin/sh
-# One worktree and one agent/<id> branch per agent task. Identical in every
+# One worktree and one agent/<id> branch per active workstream. Identical in every
 # Olaryn repository.
 #
-#   .githooks/agent-task start <id>    new worktree .worktrees/<id> on agent/<id>, from origin/main
+#   .githooks/agent-task start <id> [--parallel REASON]    resume existing workstream or create an explicitly independent one
 #   .githooks/agent-task land          (inside the task worktree) rebase on origin/main, push to main
 #   .githooks/agent-task finish <id>   remove a landed task's worktree and branch
 #   .githooks/agent-task list          task branches, landed or not
@@ -22,12 +22,44 @@ cmd=${1:-}
 case "$cmd" in
 start)
   id=${1:-}
-  valid_id "$id" || die "usage: start <id>  (letters, digits, '.', '_', '-')"
+  valid_id "$id" || die "usage: start <workstream-id> [--parallel REASON]"
+  shift
+  reason=
+  if [ "$#" -ne 0 ]; then
+    [ "$#" -eq 2 ] && [ "$1" = "--parallel" ] && [ -n "$2" ] ||
+      die "usage: start <workstream-id> [--parallel REASON]"
+    reason=$2
+    case "$reason" in -*) die "provide a parallel workstream reason" ;; esac
+  fi
   dir="$main/.worktrees/$id"
-  [ ! -e "$dir" ] || die "$dir already exists"
-  ! git show-ref --verify --quiet "refs/heads/agent/$id" || die "branch agent/$id already exists"
+  br="agent/$id"
+  # Serialize starts per repository, including starts from another linked checkout.
+  common=$(git -C "$main" rev-parse --path-format=absolute --git-common-dir)
+  lock="$common/olaryn-workstream-start.lock"
+  mkdir "$lock" 2>/dev/null || die "another workstream start is in progress; inspect $lock if stale"
+  trap 'rmdir "$lock"' EXIT
+  trap 'exit 1' HUP INT TERM
+  if [ -d "$dir" ] && [ ! -L "$dir" ] &&
+     [ "$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || :)" = "$dir" ] &&
+     [ "$(git -C "$dir" symbolic-ref --short -q HEAD 2>/dev/null || :)" = "$br" ] &&
+     [ "$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null || :)" = "$common" ] &&
+     git -C "$main" worktree list --porcelain | grep -Fqx "worktree $dir"; then
+    echo "agent-task: resume $dir (verify exclusive writer ownership first; no changes made)"
+    exit 0
+  fi
+  [ ! -e "$dir" ] && [ ! -L "$dir" ] || die "$dir exists but is not the expected registered workstream"
+  ! git show-ref --verify --quiet "refs/heads/$br" || die "branch $br already exists; recover/resume it instead of creating a replacement"
+  others=$(git -C "$main" worktree list --porcelain | sed -n 's/^worktree //p' | tail -n +2)
+  if [ -n "$others" ] && [ -z "$reason" ]; then
+    printf '%s\n' "agent-task: existing worktrees (reuse a related workstream or finish landed work):" "$others" >&2
+    die "another workstream requires --parallel REASON (independent concurrent work or pinned release isolation)"
+  fi
   git -C "$main" fetch --quiet origin main
-  git -C "$main" worktree add --quiet --no-track -b "agent/$id" "$dir" origin/main
+  git -C "$main" worktree add --quiet --no-track -b "$br" "$dir" origin/main
+  if [ -n "$reason" ]; then
+    git -C "$main" config "branch.$br.olarynParallelReason" "$reason"
+    echo "agent-task: parallel workstream reason recorded: $reason"
+  fi
   echo "agent-task: work in $dir"
   echo "agent-task: commit, run 'make verify', then '.githooks/agent-task land'"
   ;;
@@ -85,5 +117,5 @@ list)
   done
   ;;
 
-*) die "usage: agent-task start <id> | land | finish <id> | list" ;;
+*) die "usage: agent-task start <id> [--parallel REASON] | land | finish <id> | list" ;;
 esac
