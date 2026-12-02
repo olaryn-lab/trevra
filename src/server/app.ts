@@ -1,3 +1,4 @@
+import { telemetry } from './operational-telemetry.js';
 import { mountAccountMigration } from './auth-service.js';
 import { nativeTrevraEnabled, NATIVE_TREVRA_ORIGIN } from './native-product-passkey.js';
 import express, {
@@ -763,6 +764,8 @@ export function createApp(db: Db, options: CreateAppOptions = {}) {
   configureAuthProvisioning(db);
 
   const app = express();
+  const operational = telemetry();
+  if (operational) app.use(operational.middleware);
   app.disable('x-powered-by');
   app.set('trust proxy', 1);
   app.use((_req, res, next) => {

@@ -1,3 +1,4 @@
+import { persistCampaignTrace } from '../campaign-trace.js';
 import { id, type Db } from '../db.js';
 import { appendDomainEvent } from '../control-plane/events.js';
 import { COUNTED_MESSAGE_KINDS, recordAction } from './actions.js';
@@ -1833,17 +1834,24 @@ export async function startManagedCampaign(
   // sequence already chosen for pending leads, and admitted leads carry their
   // own immutable snapshot from wave admission.
   await db.transaction(async (tx) => {
-    if (options.beforeActivate) {
-      const current = await tx
-        .prepare('SELECT status FROM linkedin_campaigns WHERE workspace_id=? AND id=? FOR UPDATE')
-        .get<{ status: string }>(workspaceId, campaignId);
-      if (current && current.status !== 'running') await options.beforeActivate(tx);
-    }
+    const traceEnabled = Boolean(process.env.OLARYN_RUN_TRACE_KEY_FILE);
+    const current =
+      options.beforeActivate || traceEnabled
+        ? await tx
+            .prepare(
+              'SELECT status FROM linkedin_campaigns WHERE workspace_id=? AND id=? FOR UPDATE'
+            )
+            .get<{ status: string }>(workspaceId, campaignId)
+        : undefined;
+    if (current && current.status !== 'running') await options.beforeActivate?.(tx);
     await tx
       .prepare(
         `UPDATE linkedin_campaigns SET status='running',started_at=COALESCE(started_at,?),paused_at=NULL,updated_at=? WHERE workspace_id=? AND id=?`
       )
       .run(timestamp, timestamp, workspaceId, campaignId);
+    if (traceEnabled && current && current.status !== 'running') {
+      await persistCampaignTrace(tx, workspaceId, campaignId);
+    }
     // Pending means not admitted. Starting/resuming a campaign never promotes the whole audience;
     // the runner's admission pass creates a capacity-safe wave later.
     await tx

@@ -1,3 +1,4 @@
+import { shutdownTelemetry } from './operational-telemetry.js';
 import { readFile } from 'node:fs/promises';
 import { extname, resolve } from 'node:path';
 import express from 'express';
@@ -156,6 +157,7 @@ async function shutdown(signal: string) {
   console.log(`${signal} received; shutting down`);
   await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
   await Promise.all([db.close(), closeAuthDatabase()]);
+  await shutdownTelemetry();
   process.exit(0);
 }
 

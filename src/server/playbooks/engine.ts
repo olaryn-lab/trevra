@@ -15,6 +15,7 @@ import {
 } from '../control-plane/execution.js';
 import { executeWorkspaceSkill, getWorkspaceSkillManifest } from '../skill-api.js';
 import { notifyTemporalPlaybook, orchestrationMode } from '../orchestration/client.js';
+import { observeRun, persistRunTrace } from '../run-trace.js';
 import { getPlaybook, listWorkspacePlaybooks } from './registry.js';
 import { resolveTemplate, type PlaybookTemplateContext } from './template.js';
 import type {
@@ -89,6 +90,7 @@ export async function startPlaybookRun(
         now,
         now
       );
+    await persistRunTrace(tx, 'playbook', input.workspaceId, runId);
     for (const step of playbook.steps) {
       // Same `input.workspaceId` the `playbook_runs` insert above already
       // stored: a step run belongs to exactly the tenant that owns its run, and
@@ -504,6 +506,22 @@ export async function getPlaybookRun(
   };
 }
 
+/** Both orchestrators recover the same authoritative run context. */
+export async function advanceBackgroundPlaybookRun(
+  db: Db,
+  workspaceId: string,
+  runId: string
+): Promise<PlaybookRun> {
+  return observeRun(
+    db,
+    'playbook',
+    workspaceId,
+    runId,
+    () => advancePlaybookRun(db, workspaceId, runId),
+    (run) => run.status === 'failed'
+  );
+}
+
 export async function runReadyPlaybooks(db: Db): Promise<number> {
   if (orchestrationMode() === 'temporal') return 0;
   const rows = await db
@@ -517,7 +535,7 @@ export async function runReadyPlaybooks(db: Db): Promise<number> {
   let processed = 0;
   for (const row of rows) {
     try {
-      await advancePlaybookRun(db, row.workspace_id, row.id);
+      await advanceBackgroundPlaybookRun(db, row.workspace_id, row.id);
       processed += 1;
     } catch (error) {
       console.error('Playbook resume failed', row.id, error);

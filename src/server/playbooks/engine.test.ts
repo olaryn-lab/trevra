@@ -13,6 +13,8 @@ import { LAWFUL_BASIS_POLICY_NAME } from '../control-plane/policy.js';
 import { recordLawfulBasis, setContactCountry } from '../compliance/lawful-basis.js';
 import { registerSkill } from '../skills/registry.js';
 import {
+  advanceBackgroundPlaybookRun,
+  runReadyPlaybooks,
   decidePlaybookApproval,
   getPlaybookRun,
   startPlaybookRun,
@@ -754,4 +756,73 @@ describe('gtm.thread-reply playbook', () => {
     expect(run.status).toBe('failed');
     expect(run.steps.find((step) => step.stepId === 'draft')?.status).not.toBe('completed');
   });
+});
+
+it('links the same durable playbook run through both background entry points', async () => {
+  const { traceFixture } = await import('../../../test-support/run-trace.js');
+  const { verifyRun, MAX_AGE } = await import('../run-trace.js');
+  const f = await traceFixture();
+  try {
+    const database = await openTestDb();
+    const run = await f.t.observe('http.api', () =>
+      startPlaybookRun(database, {
+        workspaceId: DEMO_WORKSPACE_ID,
+        playbookId: 'test.score-approval',
+        payload: {
+          lead: {
+            platform: 'shopify',
+            vertical: 'footwear',
+            catalogSize: 100,
+            contactEmail: 'synthetic-private@example.test'
+          }
+        },
+        actorType: 'user',
+        actorId: DEMO_USER_ID
+      })
+    );
+    expect(run.status).toBe('waiting_approval');
+    const row = await database
+      .prepare('SELECT envelope FROM playbook_run_diagnostics WHERE run_id=?')
+      .get<{ envelope: string }>(run.id);
+    expect(row?.envelope).toBeDefined();
+    const envelope = row!.envelope;
+    const issued = Number(envelope.split('.')[0]);
+    expect(verifyRun('playbook', DEMO_WORKSPACE_ID, run.id, envelope, issued)).toBeDefined();
+    expect(verifyRun('enrichment', DEMO_WORKSPACE_ID, run.id, envelope, issued)).toBeUndefined();
+    expect(verifyRun('playbook', 'other-workspace', run.id, envelope, issued)).toBeUndefined();
+    expect(
+      verifyRun('playbook', DEMO_WORKSPACE_ID, run.id + 'x', envelope, issued)
+    ).toBeUndefined();
+    expect(
+      verifyRun('playbook', DEMO_WORKSPACE_ID, run.id, envelope, issued + MAX_AGE + 1)
+    ).toBeUndefined();
+    expect(
+      verifyRun('playbook', DEMO_WORKSPACE_ID, run.id, envelope + 'x', issued)
+    ).toBeUndefined();
+    // Exercise the entry point used by the Temporal activity, then the PostgreSQL sweep.
+    expect((await advanceBackgroundPlaybookRun(database, DEMO_WORKSPACE_ID, run.id)).status).toBe(
+      'waiting_approval'
+    );
+    await database.prepare("UPDATE playbook_runs SET status='queued' WHERE id=?").run(run.id);
+    expect(await runReadyPlaybooks(database)).toBe(1);
+    expect((await getPlaybookRun(database, DEMO_WORKSPACE_ID, run.id))?.status).toBe(
+      'waiting_approval'
+    );
+    expect(JSON.stringify(run)).not.toContain(envelope);
+    const spans = await f.spans();
+    const dispatch = spans.find((s: any) => s.name === 'workflow.dispatch');
+    const consumers = spans.filter((s: any) => s.name === 'worker.playbook.run');
+    expect(consumers).toHaveLength(2);
+    expect(
+      consumers.every(
+        (s: any) =>
+          s.kind === 5 && s.parentSpanId === dispatch.spanId && s.traceId === dispatch.traceId
+      )
+    ).toBe(true);
+    expect(new Set(consumers.map((s: any) => s.spanId)).size).toBe(2);
+    expect(JSON.stringify(f.received)).not.toContain(envelope);
+    expect(JSON.stringify(f.received)).not.toContain('synthetic-private');
+  } finally {
+    await f.close();
+  }
 });

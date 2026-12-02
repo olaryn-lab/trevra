@@ -1,3 +1,4 @@
+import { observe } from './operational-telemetry.js';
 import nodemailer from 'nodemailer';
 
 export interface SmtpConfig {
@@ -67,13 +68,18 @@ export async function sendTransactionalEmail(input: {
     socketTimeout: 30_000
   });
 
-  await transporter.sendMail({
-    from: { name: config.fromName, address: config.from },
-    to: input.to,
-    subject: input.subject,
-    text: input.text,
-    html: input.html
-  });
+  await observe(
+    'email.transactional',
+    () =>
+      transporter.sendMail({
+        from: { name: config.fromName, address: config.from },
+        to: input.to,
+        subject: input.subject,
+        text: input.text,
+        html: input.html
+      }),
+    true
+  );
 }
 
 export async function sendOrganizationInvitationEmail(input: {

@@ -54,6 +54,14 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@nangohq/frontend": "^0.71.2",
     "@nangohq/node": "^0.71.2",
+    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/exporter-logs-otlp-http": "0.301.2",
+    "@opentelemetry/exporter-metrics-otlp-http": "0.301.2",
+    "@opentelemetry/exporter-trace-otlp-http": "0.301.2",
+    "@opentelemetry/resources": "3.1.1",
+    "@opentelemetry/sdk-logs": "3.1.1",
+    "@opentelemetry/sdk-metrics": "3.1.1",
+    "@opentelemetry/sdk-trace": "3.1.1",
     "@temporalio/client": "^1.21.1",
     "@temporalio/worker": "^1.21.1",
     "@temporalio/workflow": "^1.21.1",
@@ -114,8 +122,6 @@
     "archiver-utils": {
       "glob": "^14.0.3"
     },
-    "readdir-glob": {
-      "minimatch": "^11.0.3"
-    }
+    "minimatch": "11.0.10"
   }
 }

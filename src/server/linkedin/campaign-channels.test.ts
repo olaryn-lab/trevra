@@ -2903,3 +2903,46 @@ describe('campaign channel executor', () => {
     ).toEqual({ status: 'skipped' });
   });
 });
+
+it('links a claimed channel attempt to its activation and marks unknown outcomes as errors', async () => {
+  const { traceFixture } = await import('../../../test-support/run-trace.js');
+  const { observeCampaign, CHANNEL_BUDGET } = await import('../campaign-trace.js');
+  const { verifyRun } = await import('../run-trace.js');
+  const f = await traceFixture();
+  try {
+    await seedReadyMailbox();
+    const campaignId = await f.t.observe('http.campaign', () =>
+      queuedReviewEmail('trace-channel-claim')
+    );
+    const diag = () =>
+      db
+        .prepare(
+          'SELECT envelope,channel_remaining FROM linkedin_campaign_diagnostics WHERE campaign_id=?'
+        )
+        .get<{ envelope: string; channel_remaining: number }>(campaignId);
+    const original = (await diag())!;
+    const parent = verifyRun('campaign', WORKSPACE, campaignId, original.envelope)!;
+    expect(original.channel_remaining).toBe(CHANNEL_BUDGET);
+    // An unclaimed action cannot spend the correlation budget.
+    await observeCampaign(db, WORKSPACE, campaignId, 'channel', async () => 0, {
+      id: 'trace-channel-claim',
+      attempt: 0
+    });
+    expect((await diag())!.channel_remaining).toBe(CHANNEL_BUDGET);
+    nangoMock.post.mockRejectedValueOnce(new Error('private-synthetic-provider-unknown'));
+    expect(await runCampaignChannelActions(db, WORKSPACE, NOW, 1)).toMatchObject({
+      claimed: 1,
+      unknown: 1
+    });
+    expect((await diag())!.channel_remaining).toBe(CHANNEL_BUDGET - 1);
+    const spans = await f.spans();
+    const channels = spans.filter((s: any) => s.name === 'worker.campaign.channel');
+    expect(channels).toHaveLength(2);
+    const linked = channels.find((s: any) => s.parentSpanId === parent.spanId);
+    expect(linked).toMatchObject({ traceId: parent.traceId, kind: 5, status: { code: 2 } });
+    expect(JSON.stringify(f.received)).not.toContain('private-synthetic-provider-unknown');
+    expect(JSON.stringify(f.received)).not.toContain(original.envelope);
+  } finally {
+    await f.close();
+  }
+});

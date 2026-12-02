@@ -1,3 +1,4 @@
+import { observeCampaign } from '../campaign-trace.js';
 import { createHash } from 'node:crypto';
 import { id, type Db } from '../db.js';
 import { recordAction, type LinkedInActionKind, type LinkedInActionStatus } from './actions.js';
@@ -1244,267 +1245,267 @@ async function planManagedCampaigns(db: Db, workspaceId: string, now: Date): Pro
         ? snapshot
         : ((await getWorkflow(db, workspaceId, campaign.workflow_id))?.steps ?? []));
     if (steps.length === 0) continue;
-
     if (!campaignStartedForSchedule(campaign, now)) continue;
-    const endAt = parseIso(campaign.scheduled_end_at);
-    const ended = Boolean(endAt && now.getTime() >= endAt.getTime());
-    if (ended && campaign.end_behavior === 'stop_immediately') {
-      const timestamp = now.toISOString();
-      await db.transaction(async (tx) => {
-        await tx
-          .prepare(
-            `UPDATE linkedin_campaigns SET status='stopped',updated_at=? WHERE workspace_id=? AND id=? AND status='running'`
-          )
-          .run(timestamp, workspaceId, campaign.id);
-        await tx
-          .prepare(
-            `UPDATE linkedin_campaign_members SET status='removed',next_eligible_at=NULL,ended_at=?::timestamptz,updated_at=?::timestamptz WHERE workspace_id=? AND campaign_id=? AND status = ANY(?::text[])`
-          )
-          .run(timestamp, timestamp, workspaceId, campaign.id, [...LIVE_MEMBER_STATUSES]);
-        await tx
-          .prepare(
-            `UPDATE linkedin_actions SET status='skipped',recorded_at=NULL,claimed_at=NULL WHERE workspace_id=? AND campaign_id=? AND status IN ('planned','held') AND claimed_at IS NULL`
-          )
-          .run(workspaceId, campaign.id);
-      });
-      continue;
-    }
-    if (ended && campaign.end_behavior === 'pause_all') {
-      const timestamp = now.toISOString();
-      await db.transaction(async (tx) => {
-        await tx
-          .prepare(
-            `UPDATE linkedin_campaigns SET status='paused',paused_at=?::timestamptz,updated_at=?::timestamptz WHERE workspace_id=? AND id=? AND status='running'`
-          )
-          .run(timestamp, timestamp, workspaceId, campaign.id);
-        await tx
-          .prepare(
-            `UPDATE linkedin_actions SET status='held' WHERE workspace_id=? AND campaign_id=? AND status='planned' AND claimed_at IS NULL`
-          )
-          .run(workspaceId, campaign.id);
-      });
-      continue;
-    }
+    await observeCampaign(db, workspaceId, campaign.id, 'plan', async () => {
+      const endAt = parseIso(campaign.scheduled_end_at);
+      const ended = Boolean(endAt && now.getTime() >= endAt.getTime());
+      if (ended && campaign.end_behavior === 'stop_immediately') {
+        const timestamp = now.toISOString();
+        await db.transaction(async (tx) => {
+          await tx
+            .prepare(
+              `UPDATE linkedin_campaigns SET status='stopped',updated_at=? WHERE workspace_id=? AND id=? AND status='running'`
+            )
+            .run(timestamp, workspaceId, campaign.id);
+          await tx
+            .prepare(
+              `UPDATE linkedin_campaign_members SET status='removed',next_eligible_at=NULL,ended_at=?::timestamptz,updated_at=?::timestamptz WHERE workspace_id=? AND campaign_id=? AND status = ANY(?::text[])`
+            )
+            .run(timestamp, timestamp, workspaceId, campaign.id, [...LIVE_MEMBER_STATUSES]);
+          await tx
+            .prepare(
+              `UPDATE linkedin_actions SET status='skipped',recorded_at=NULL,claimed_at=NULL WHERE workspace_id=? AND campaign_id=? AND status IN ('planned','held') AND claimed_at IS NULL`
+            )
+            .run(workspaceId, campaign.id);
+        });
+        return;
+      }
+      if (ended && campaign.end_behavior === 'pause_all') {
+        const timestamp = now.toISOString();
+        await db.transaction(async (tx) => {
+          await tx
+            .prepare(
+              `UPDATE linkedin_campaigns SET status='paused',paused_at=?::timestamptz,updated_at=?::timestamptz WHERE workspace_id=? AND id=? AND status='running'`
+            )
+            .run(timestamp, timestamp, workspaceId, campaign.id);
+          await tx
+            .prepare(
+              `UPDATE linkedin_actions SET status='held' WHERE workspace_id=? AND campaign_id=? AND status='planned' AND claimed_at IS NULL`
+            )
+            .run(workspaceId, campaign.id);
+        });
+        return;
+      }
 
-    const usableSenders =
-      cachedUsableSenders.get(campaign.id) ??
-      (await (async () => {
-        const usable: Array<{ key: string; seat: LinkedInSeat }> = [];
-        for (const key of campaignSenderKeys(campaign)) {
-          const loaded = await loadSeat(key);
-          if (!loaded) continue;
-          const posture = effectivePosture(loaded, now);
-          if (posture === 'paused' || posture === 'cooldown') continue;
-          const scoped = campaignSeatWindow(loaded, campaign);
-          if (scoped.workingDays.length === 0 || scoped.workEndMinute <= scoped.workStartMinute)
-            continue;
-          usable.push({ key, seat: scoped });
-        }
-        return usable;
-      })());
-    for (const sender of usableSenders)
-      if (!floors.has(sender.key))
-        floors.set(sender.key, await ledgerFloorFor(db, workspaceId, sender.key));
-    if (usableSenders.length === 0) {
-      const blocked = await db
-        .prepare(
-          `SELECT COUNT(*)::int AS total FROM linkedin_campaign_members WHERE workspace_id=? AND campaign_id=? AND status IN ('active','waiting')`
-        )
-        .get<{ total: number }>(workspaceId, campaign.id);
-      result.membersBlocked += blocked?.total ?? 0;
-      continue;
-    }
+      const usableSenders =
+        cachedUsableSenders.get(campaign.id) ??
+        (await (async () => {
+          const usable: Array<{ key: string; seat: LinkedInSeat }> = [];
+          for (const key of campaignSenderKeys(campaign)) {
+            const loaded = await loadSeat(key);
+            if (!loaded) continue;
+            const posture = effectivePosture(loaded, now);
+            if (posture === 'paused' || posture === 'cooldown') continue;
+            const scoped = campaignSeatWindow(loaded, campaign);
+            if (scoped.workingDays.length === 0 || scoped.workEndMinute <= scoped.workStartMinute)
+              continue;
+            usable.push({ key, seat: scoped });
+          }
+          return usable;
+        })());
+      for (const sender of usableSenders)
+        if (!floors.has(sender.key))
+          floors.set(sender.key, await ledgerFloorFor(db, workspaceId, sender.key));
+      if (usableSenders.length === 0) {
+        const blocked = await db
+          .prepare(
+            `SELECT COUNT(*)::int AS total FROM linkedin_campaign_members WHERE workspace_id=? AND campaign_id=? AND status IN ('active','waiting')`
+          )
+          .get<{ total: number }>(workspaceId, campaign.id);
+        result.membersBlocked += blocked?.total ?? 0;
+        return;
+      }
 
-    result.campaignsTicked += 1;
-    const actionsBeforeCampaign = result.actionsPlanned;
-    const admissionOpen = campaignAdmissionOpen(campaign, now);
-    if (admissionOpen) {
-      await enrolNewContacts(
-        db,
-        workspaceId,
-        { id: campaign.id, leadListId: campaign.lead_list_id, steps },
-        now
-      );
-    } else if (ended && campaign.end_behavior === 'finish_waves') {
-      // The audience that never entered a wave must not keep the campaign alive forever.
-      await db
-        .prepare(
-          `UPDATE linkedin_campaign_members SET status='excluded',exclusion_reason='Campaign admission window ended',ended_at=?::timestamptz,updated_at=?::timestamptz
+      result.campaignsTicked += 1;
+      const actionsBeforeCampaign = result.actionsPlanned;
+      const admissionOpen = campaignAdmissionOpen(campaign, now);
+      if (admissionOpen) {
+        await enrolNewContacts(
+          db,
+          workspaceId,
+          { id: campaign.id, leadListId: campaign.lead_list_id, steps },
+          now
+        );
+      } else if (ended && campaign.end_behavior === 'finish_waves') {
+        // The audience that never entered a wave must not keep the campaign alive forever.
+        await db
+          .prepare(
+            `UPDATE linkedin_campaign_members SET status='excluded',exclusion_reason='Campaign admission window ended',ended_at=?::timestamptz,updated_at=?::timestamptz
          WHERE workspace_id=? AND campaign_id=? AND status='pending' AND admitted_at IS NULL`
-        )
-        .run(now.toISOString(), now.toISOString(), workspaceId, campaign.id);
-    }
-    // The planning boundary: a suppression, Never Contact entry or DNC flag
-    // written after enrolment retires the member before admission and before
-    // any step of theirs is planned this tick.
-    await retireSuppressedCampaignMembers(db, workspaceId, campaign.id, now);
+          )
+          .run(now.toISOString(), now.toISOString(), workspaceId, campaign.id);
+      }
+      // The planning boundary: a suppression, Never Contact entry or DNC flag
+      // written after enrolment retires the member before admission and before
+      // any step of theirs is planned this tick.
+      await retireSuppressedCampaignMembers(db, workspaceId, campaign.id, now);
 
-    const budgetBySeat = new Map<string, Map<BudgetedKind, number>>();
-    const paidInmailRemainingBySeat = new Map<string, number>();
-    for (const sender of usableSenders) {
-      // A campaign shares the seat's one budget, without a day-one multiplier.
-      // Count already-planned rows so a repeated tick cannot plan them twice.
-      const used = await db
-        .prepare(
-          `SELECT kind,COUNT(*)::int AS total FROM linkedin_actions
+      const budgetBySeat = new Map<string, Map<BudgetedKind, number>>();
+      const paidInmailRemainingBySeat = new Map<string, number>();
+      for (const sender of usableSenders) {
+        // A campaign shares the seat's one budget, without a day-one multiplier.
+        // Count already-planned rows so a repeated tick cannot plan them twice.
+        const used = await db
+          .prepare(
+            `SELECT kind,COUNT(*)::int AS total FROM linkedin_actions
          WHERE workspace_id=? AND campaign_id=? AND seat_key=? AND status<>'skipped'
            AND planned_for IS NOT NULL AND planned_for>=?::timestamptz AND planned_for<=?::timestamptz
            AND kind = ANY(?::text[]) GROUP BY kind`
-        )
-        .all<{ kind: string; total: number }>(
-          workspaceId,
-          campaign.id,
-          sender.key,
-          windowStart,
-          windowEnd,
-          [...MANAGED_LEDGER_KINDS]
-        );
-      const campaignUsed = new Map<BudgetedKind, number>();
-      for (const row of used) {
-        const bucket = budgetKindForLedgerKind(row.kind as LinkedInActionKind);
-        if (bucket) campaignUsed.set(bucket, (campaignUsed.get(bucket) ?? 0) + Number(row.total));
-      }
-      const budget = new Map<BudgetedKind, number>();
-      for (const kind of BUDGETED_KINDS) {
-        const fairShare = fairQuota.get(fairQuotaKey(campaign.id, sender.key, kind)) ?? 0;
-        // The gate's daily ceiling for this seat today; a kind no campaign
-        // demands on it has no fair share either.
-        const campaignLimit = campaignActionLimit(
-          seatDayCeiling.get(sender.key)?.get(kind) ?? 0,
-          campaign.started_at,
-          now
-        );
-        budget.set(
-          kind,
-          Math.min(fairShare, Math.max(0, campaignLimit - (campaignUsed.get(kind) ?? 0)))
-        );
-      }
+          )
+          .all<{ kind: string; total: number }>(
+            workspaceId,
+            campaign.id,
+            sender.key,
+            windowStart,
+            windowEnd,
+            [...MANAGED_LEDGER_KINDS]
+          );
+        const campaignUsed = new Map<BudgetedKind, number>();
+        for (const row of used) {
+          const bucket = budgetKindForLedgerKind(row.kind as LinkedInActionKind);
+          if (bucket) campaignUsed.set(bucket, (campaignUsed.get(bucket) ?? 0) + Number(row.total));
+        }
+        const budget = new Map<BudgetedKind, number>();
+        for (const kind of BUDGETED_KINDS) {
+          const fairShare = fairQuota.get(fairQuotaKey(campaign.id, sender.key, kind)) ?? 0;
+          // The gate's daily ceiling for this seat today; a kind no campaign
+          // demands on it has no fair share either.
+          const campaignLimit = campaignActionLimit(
+            seatDayCeiling.get(sender.key)?.get(kind) ?? 0,
+            campaign.started_at,
+            now
+          );
+          budget.set(
+            kind,
+            Math.min(fairShare, Math.max(0, campaignLimit - (campaignUsed.get(kind) ?? 0)))
+          );
+        }
 
-      const campaignPaid = await db
-        .prepare(
-          `SELECT COUNT(*)::int AS total FROM linkedin_actions
+        const campaignPaid = await db
+          .prepare(
+            `SELECT COUNT(*)::int AS total FROM linkedin_actions
            WHERE workspace_id=? AND campaign_id=? AND seat_key=? AND kind='inmail'
              AND paid_credit_used=TRUE AND status<>'skipped'
              AND COALESCE(recorded_at,planned_for,created_at)>=?::timestamptz`
-        )
-        .get<{ total: number }>(
-          workspaceId,
-          campaign.id,
-          sender.key,
-          new Date(now.getTime() - 30 * 86_400_000).toISOString()
+          )
+          .get<{ total: number }>(
+            workspaceId,
+            campaign.id,
+            sender.key,
+            new Date(now.getTime() - 30 * 86_400_000).toISOString()
+          );
+        const campaignPaidRemaining = Math.max(
+          0,
+          (campaign.inmail_credit_cap ?? 0) - Number(campaignPaid?.total ?? 0)
         );
-      const campaignPaidRemaining = Math.max(
-        0,
-        (campaign.inmail_credit_cap ?? 0) - Number(campaignPaid?.total ?? 0)
-      );
-      paidInmailRemainingBySeat.set(
-        sender.key,
-        Math.min(paidInmailSeatRemaining.get(sender.key) ?? 0, campaignPaidRemaining)
-      );
-      budgetBySeat.set(sender.key, budget);
-    }
+        paidInmailRemainingBySeat.set(
+          sender.key,
+          Math.min(paidInmailSeatRemaining.get(sender.key) ?? 0, campaignPaidRemaining)
+        );
+        budgetBySeat.set(sender.key, budget);
+      }
 
-    if (admissionOpen) {
-      const counts = await db
-        .prepare(
-          `SELECT
+      if (admissionOpen) {
+        const counts = await db
+          .prepare(
+            `SELECT
            COUNT(*) FILTER (WHERE status='pending' AND admitted_at IS NULL)::int AS pending,
            COUNT(*) FILTER (WHERE admitted_at IS NOT NULL AND status IN ('active','waiting','manual','paused'))::int AS in_sequence,
            COUNT(*) FILTER (WHERE admitted_at>=?::timestamptz)::int AS admitted_today
          FROM linkedin_campaign_members WHERE workspace_id=? AND campaign_id=?`
-        )
-        .get<{ pending: number; in_sequence: number; admitted_today: number }>(
-          new Date(now.getTime() - 86_400_000).toISOString(),
-          workspaceId,
-          campaign.id
-        );
+          )
+          .get<{ pending: number; in_sequence: number; admitted_today: number }>(
+            new Date(now.getTime() - 86_400_000).toISOString(),
+            workspaceId,
+            campaign.id
+          );
 
-      const backlogRows = await db
-        .prepare(
-          `SELECT step_index,COUNT(*)::int AS total FROM linkedin_campaign_members
+        const backlogRows = await db
+          .prepare(
+            `SELECT step_index,COUNT(*)::int AS total FROM linkedin_campaign_members
          WHERE workspace_id=? AND campaign_id=? AND admitted_at IS NOT NULL AND status IN ('active','waiting')
          GROUP BY step_index`
-        )
-        .all<{ step_index: number; total: number }>(workspaceId, campaign.id);
-      const backlog: Partial<Record<AdmissionKind, number>> = {};
-      for (const row of backlogRows) {
-        const step = steps[Number(row.step_index)];
-        if (!step) continue;
-        const kind = admissionKindForStep(step);
-        if (kind) backlog[kind] = (backlog[kind] ?? 0) + Number(row.total);
-      }
-      const available: Partial<Record<AdmissionKind, number>> = {};
-      for (const kind of [
-        'invite',
-        'dm',
-        'inmail',
-        'profile_view',
-        'follow',
-        'like',
-        'endorse'
-      ] as const) {
-        available[kind] = usableSenders.reduce(
-          (sum, sender) => sum + (budgetBySeat.get(sender.key)?.get(kind) ?? 0),
-          0
-        );
-      }
-      const policy = parseJsonObject(campaign.admission_policy_json) as AdmissionPolicy;
-      const forecast = await campaignAdmissionForecast(db, workspaceId, campaign.id, now);
-      const decision = decideAdmission({
-        steps,
-        pending: counts?.pending ?? 0,
-        inSequence: counts?.in_sequence ?? 0,
-        admittedToday: counts?.admitted_today ?? 0,
-        available,
-        backlog,
-        policy,
-        lastAdmissionAt: campaign.last_admission_at,
-        now,
-        acceptanceRate: forecast.acceptanceRate,
-        acceptanceSampleSize: forecast.acceptanceSampleSize,
-        noReplyRate: forecast.noReplyRate,
-        replySampleSize: forecast.replySampleSize,
-        outcomeThrottle: forecast.throttle,
-        outcomeSampleSize: forecast.outcomeSampleSize,
-        outcomeThrottleReason: forecast.reasons.join(' '),
-        hasUsableFutureSlot: usableSenders.some(({ seat }) => nextOpenInstant(seat, now) !== null)
-      });
-      if (decision.admit > 0) {
-        const perLeadDemand = workflowAdmissionDemand(steps);
-        const hasPacedDemand = Object.values(perLeadDemand).some((demand) => demand > 0);
-        const senderCapacities: Record<string, number> = {};
-        if (hasPacedDemand) {
-          for (const sender of usableSenders) {
-            const limits: number[] = [];
-            for (const [kind, demand] of Object.entries(perLeadDemand) as Array<
-              [AdmissionKind, number]
-            >) {
-              if (demand <= 0) continue;
-              limits.push(
-                Math.floor((budgetBySeat.get(sender.key)?.get(kind) ?? 0) / Math.max(1, demand))
-              );
-            }
-            senderCapacities[sender.key] = Math.max(0, Math.min(...limits));
-          }
+          )
+          .all<{ step_index: number; total: number }>(workspaceId, campaign.id);
+        const backlog: Partial<Record<AdmissionKind, number>> = {};
+        for (const row of backlogRows) {
+          const step = steps[Number(row.step_index)];
+          if (!step) continue;
+          const kind = admissionKindForStep(step);
+          if (kind) backlog[kind] = (backlog[kind] ?? 0) + Number(row.total);
         }
-        await admitPendingCampaignMembers(
-          db,
-          {
-            workspaceId,
-            campaignId: campaign.id,
-            steps,
-            decision,
-            senderKeys: usableSenders.map((sender) => sender.key),
-            ...(hasPacedDemand ? { senderCapacities } : {})
-          },
-          now
-        );
+        const available: Partial<Record<AdmissionKind, number>> = {};
+        for (const kind of [
+          'invite',
+          'dm',
+          'inmail',
+          'profile_view',
+          'follow',
+          'like',
+          'endorse'
+        ] as const) {
+          available[kind] = usableSenders.reduce(
+            (sum, sender) => sum + (budgetBySeat.get(sender.key)?.get(kind) ?? 0),
+            0
+          );
+        }
+        const policy = parseJsonObject(campaign.admission_policy_json) as AdmissionPolicy;
+        const forecast = await campaignAdmissionForecast(db, workspaceId, campaign.id, now);
+        const decision = decideAdmission({
+          steps,
+          pending: counts?.pending ?? 0,
+          inSequence: counts?.in_sequence ?? 0,
+          admittedToday: counts?.admitted_today ?? 0,
+          available,
+          backlog,
+          policy,
+          lastAdmissionAt: campaign.last_admission_at,
+          now,
+          acceptanceRate: forecast.acceptanceRate,
+          acceptanceSampleSize: forecast.acceptanceSampleSize,
+          noReplyRate: forecast.noReplyRate,
+          replySampleSize: forecast.replySampleSize,
+          outcomeThrottle: forecast.throttle,
+          outcomeSampleSize: forecast.outcomeSampleSize,
+          outcomeThrottleReason: forecast.reasons.join(' '),
+          hasUsableFutureSlot: usableSenders.some(({ seat }) => nextOpenInstant(seat, now) !== null)
+        });
+        if (decision.admit > 0) {
+          const perLeadDemand = workflowAdmissionDemand(steps);
+          const hasPacedDemand = Object.values(perLeadDemand).some((demand) => demand > 0);
+          const senderCapacities: Record<string, number> = {};
+          if (hasPacedDemand) {
+            for (const sender of usableSenders) {
+              const limits: number[] = [];
+              for (const [kind, demand] of Object.entries(perLeadDemand) as Array<
+                [AdmissionKind, number]
+              >) {
+                if (demand <= 0) continue;
+                limits.push(
+                  Math.floor((budgetBySeat.get(sender.key)?.get(kind) ?? 0) / Math.max(1, demand))
+                );
+              }
+              senderCapacities[sender.key] = Math.max(0, Math.min(...limits));
+            }
+          }
+          await admitPendingCampaignMembers(
+            db,
+            {
+              workspaceId,
+              campaignId: campaign.id,
+              steps,
+              decision,
+              senderKeys: usableSenders.map((sender) => sender.key),
+              ...(hasPacedDemand ? { senderCapacities } : {})
+            },
+            now
+          );
+        }
       }
-    }
 
-    const members = await db
-      .prepare(
-        `SELECT m.id,m.contact_id,m.step_index,m.current_step_id,m.completed_step_ids,m.next_eligible_at,m.admitted_at,m.assigned_seat_key,m.workflow_snapshot_json,m.workflow_version,m.assigned_variants,m.branch_state_json,
+      const members = await db
+        .prepare(
+          `SELECT m.id,m.contact_id,m.step_index,m.current_step_id,m.completed_step_ids,m.next_eligible_at,m.admitted_at,m.assigned_seat_key,m.workflow_snapshot_json,m.workflow_version,m.assigned_variants,m.branch_state_json,
               l.first_name,l.last_name,l.company,l.email,l.phone,l.country,l.profile_url,l.custom_fields_json
        FROM linkedin_campaign_members m
        JOIN linkedin_lead_contacts l ON l.id=m.contact_id AND l.workspace_id=m.workspace_id
@@ -1513,488 +1514,677 @@ async function planManagedCampaigns(db: Db, workspaceId: string, now: Date): Pro
        ORDER BY (CASE WHEN m.step_index>0 THEN 1 ELSE 0 END) DESC,
                 m.queue_priority DESC,m.next_eligible_at ASC NULLS FIRST,m.admitted_at ASC,m.id ASC
        LIMIT ${MEMBER_BATCH}`
-      )
-      .all<DueMemberRow>(workspaceId, campaign.id, now.toISOString());
+        )
+        .all<DueMemberRow>(workspaceId, campaign.id, now.toISOString());
 
-    // Apply action-aware priority without losing the SQL's deterministic tie-breaks.
-    members.sort((left, right) => {
-      const leftSteps = workflowStepsForMember(left, steps);
-      const rightSteps = workflowStepsForMember(right, steps);
-      const a = leftSteps[Number(left.step_index)];
-      const b = rightSteps[Number(right.step_index)];
-      const aScore = a
-        ? queuePriorityForStep(a, Number(left.step_index), now, left.next_eligible_at)
-        : 0;
-      const bScore = b
-        ? queuePriorityForStep(b, Number(right.step_index), now, right.next_eligible_at)
-        : 0;
-      return bScore - aScore;
-    });
+      // Apply action-aware priority without losing the SQL's deterministic tie-breaks.
+      members.sort((left, right) => {
+        const leftSteps = workflowStepsForMember(left, steps);
+        const rightSteps = workflowStepsForMember(right, steps);
+        const a = leftSteps[Number(left.step_index)];
+        const b = rightSteps[Number(right.step_index)];
+        const aScore = a
+          ? queuePriorityForStep(a, Number(left.step_index), now, left.next_eligible_at)
+          : 0;
+        const bScore = b
+          ? queuePriorityForStep(b, Number(right.step_index), now, right.next_eligible_at)
+          : 0;
+        return bScore - aScore;
+      });
 
-    const replied = await repliedProfiles(
-      db,
-      workspaceId,
-      members.map((member) => member.profile_url).filter((url): url is string => Boolean(url))
-    );
+      const replied = await repliedProfiles(
+        db,
+        workspaceId,
+        members.map((member) => member.profile_url).filter((url): url is string => Boolean(url))
+      );
 
-    const manualTaskIds: string[] = [];
-    const manualTaskMemberIds: string[] = [];
-    const manualTaskContactIds: string[] = [];
-    const manualTaskStepIds: string[] = [];
-    const manualTaskBodies: Array<string | null> = [];
-    const manualTaskKinds: Array<'message' | 'comment'> = [];
-    const manualTaskPostUrls: Array<string | null> = [];
-    const manualTaskSeatKeys: string[] = [];
-    const memberWrites = new Map<string, MemberWrite>();
+      const manualTaskIds: string[] = [];
+      const manualTaskMemberIds: string[] = [];
+      const manualTaskContactIds: string[] = [];
+      const manualTaskStepIds: string[] = [];
+      const manualTaskBodies: Array<string | null> = [];
+      const manualTaskKinds: Array<'message' | 'comment'> = [];
+      const manualTaskPostUrls: Array<string | null> = [];
+      const manualTaskSeatKeys: string[] = [];
+      const memberWrites = new Map<string, MemberWrite>();
 
-    await db.transaction(async (tx) => {
-      for (const member of members) {
-        const nowIso = now.toISOString();
-        const executionSteps = workflowStepsForMember(member, steps);
-        const completedStepIds = parseStepIds(member.completed_step_ids);
-        const cursor = resolveMemberStep(
-          executionSteps,
-          member.current_step_id,
-          completedStepIds,
-          Number(member.step_index)
-        );
-        const stepIndex = cursor.index;
-        const step = cursor.step;
-        const senderKey =
-          member.assigned_seat_key && budgetBySeat.has(member.assigned_seat_key)
-            ? member.assigned_seat_key
-            : usableSenders[0].key;
-        const seat =
-          usableSenders.find((candidate) => candidate.key === senderKey)?.seat ??
-          usableSenders[0].seat;
-        const budget = budgetBySeat.get(senderKey)!;
-        const lead = {
-          firstName: member.first_name,
-          lastName: member.last_name,
-          company: member.company,
-          email: member.email,
-          phone: member.phone,
-          country: member.country,
-          bookingLink,
-          customFields: parseJsonObject(member.custom_fields_json) as Record<
-            string,
-            string | number | boolean | null | undefined
-          >
-        };
-
-        if (!step) {
-          memberWrites.set(member.id, {
-            stepIndex,
-            currentStepId: null,
+      await db.transaction(async (tx) => {
+        for (const member of members) {
+          const nowIso = now.toISOString();
+          const executionSteps = workflowStepsForMember(member, steps);
+          const completedStepIds = parseStepIds(member.completed_step_ids);
+          const cursor = resolveMemberStep(
+            executionSteps,
+            member.current_step_id,
             completedStepIds,
-            status: 'completed',
-            nextEligibleAt: null,
-            lastActionId: null,
-            variants: null,
-            branchState: null,
-            updatedAt: nowIso
-          });
-          result.membersCompleted += 1;
-          continue;
-        }
-
-        if (member.assigned_seat_key && !budgetBySeat.has(member.assigned_seat_key)) {
-          memberWrites.set(
-            member.id,
-            stayOnStep(
-              stepIndex,
-              step.id,
-              completedStepIds,
-              new Date(now.getTime() + 24 * 3_600_000),
-              now,
-              branchStatePatch(`blocked:${step.id}`, {
-                reason:
-                  'The LinkedIn account assigned to this lead is unavailable. Trevra will not silently reassign an admitted lead to another sender.',
-                assignedSeatKey: member.assigned_seat_key,
-                at: nowIso
-              })
-            )
+            Number(member.step_index)
           );
-          result.membersBlocked += 1;
-          continue;
-        }
+          const stepIndex = cursor.index;
+          const step = cursor.step;
+          const senderKey =
+            member.assigned_seat_key && budgetBySeat.has(member.assigned_seat_key)
+              ? member.assigned_seat_key
+              : usableSenders[0].key;
+          const seat =
+            usableSenders.find((candidate) => candidate.key === senderKey)?.seat ??
+            usableSenders[0].seat;
+          const budget = budgetBySeat.get(senderKey)!;
+          const lead = {
+            firstName: member.first_name,
+            lastName: member.last_name,
+            company: member.company,
+            email: member.email,
+            phone: member.phone,
+            country: member.country,
+            bookingLink,
+            customFields: parseJsonObject(member.custom_fields_json) as Record<
+              string,
+              string | number | boolean | null | undefined
+            >
+          };
 
-        const hasReply = Boolean(member.profile_url && replied.has(targetKey(member.profile_url)));
-        if (hasReply) {
-          if (
-            (step.action === 'condition' || step.action === 'monitor') &&
-            step.config.condition.kind === 'replied'
-          ) {
-            const target = targetIndexForBranch(executionSteps, step.config.yesStepId);
-            const transitioned = transitionMember({
-              stepIndex,
-              targetIndex: target,
-              steps: executionSteps,
-              completedStepIds,
-              from: now,
-              actionId: null,
-              now,
-              branchState: branchStatePatch(`branch:${step.id}`, { outcome: 'yes', at: nowIso })
-            });
-            memberWrites.set(member.id, transitioned.write);
-            if (transitioned.completed) result.membersCompleted += 1;
-          } else {
+          if (!step) {
             memberWrites.set(member.id, {
               stepIndex,
               currentStepId: null,
               completedStepIds,
-              status: 'replied',
+              status: 'completed',
               nextEligibleAt: null,
               lastActionId: null,
               variants: null,
               branchState: null,
               updatedAt: nowIso
             });
-          }
-          continue;
-        }
-
-        // A/B variants may require different lead fields. Resolve the same
-        // stable member:step variant that execution uses, before the hold gate:
-        // never block a safe arm merely because an unselected arm asks for phone.
-        // Conversely, a missing field in the selected arm must never be sent.
-        const variants =
-          step.action === 'connection_request' ||
-          step.action === 'message' ||
-          step.action === 'inmail' ||
-          step.action === 'email' ||
-          step.action === 'group_message' ||
-          step.action === 'event_message'
-            ? step.config.variants
-            : undefined;
-        const selectedVariant = variants?.length
-          ? (variants.find(
-              (variant) => variant.id === parseVariants(member.assigned_variants)[step.id]
-            ) ?? chooseMessageVariant(variants, `${member.id}:${step.id}`))
-          : null;
-
-        // A removed link only blocks an arm that actually requires the link.
-        if (!bookingLink && stepUsesBookingLink(step, selectedVariant?.id)) {
-          memberWrites.set(
-            member.id,
-            stayOnStep(
-              stepIndex,
-              step.id,
-              completedStepIds,
-              new Date(now.getTime() + 3_600_000),
-              now,
-              branchStatePatch(`blocked:${step.id}`, {
-                reason: BOOKING_LINK_MISSING_MESSAGE,
-                at: nowIso
-              })
-            )
-          );
-          result.membersBlocked += 1;
-          continue;
-        }
-
-        const missingVariables = missingRequiredWorkflowVariables(step, lead, selectedVariant?.id);
-        if (missingVariables.length > 0) {
-          memberWrites.set(
-            member.id,
-            stayOnStep(
-              stepIndex,
-              step.id,
-              completedStepIds,
-              new Date(now.getTime() + 3_600_000),
-              now,
-              branchStatePatch(`blocked:${step.id}`, {
-                reason: `missing_variable:${missingVariables[0]}`,
-                missingVariables,
-                at: nowIso
-              })
-            )
-          );
-          result.membersBlocked += 1;
-          continue;
-        }
-
-        // TRV-040: the selected arm's attachment against the rich-content
-        // matrix for this step's channel. A snapshot saved before the matrix
-        // existed can carry content its channel refuses -- an invitation, group
-        // message or campaign email whose file used to be silently left behind
-        // while the text went out. HELD on this step with the matrix's reason:
-        // nothing is planned, nothing is sent, and the attachment is not
-        // stripped from the snapshot.
-        const contentRefusal = selectedVariant
-          ? variantRichContentViolation(step.action, selectedVariant)
-          : null;
-        if (contentRefusal) {
-          memberWrites.set(
-            member.id,
-            stayOnStep(
-              stepIndex,
-              step.id,
-              completedStepIds,
-              new Date(now.getTime() + 3_600_000),
-              now,
-              branchStatePatch(`blocked:${step.id}`, {
-                reason: contentRefusal.reason,
-                code: contentRefusal.code,
-                at: nowIso
-              })
-            )
-          );
-          result.membersBlocked += 1;
-          continue;
-        }
-
-        if (step.action === 'wait') {
-          const waitUntil = new Date(now.getTime() + delayMilliseconds(step.config.duration));
-          const transitioned = transitionMember({
-            stepIndex,
-            targetIndex: nextStepIndex(executionSteps, stepIndex),
-            steps: executionSteps,
-            completedStepIds,
-            from: waitUntil,
-            actionId: null,
-            now,
-            branchState: branchStatePatch(`wait:${step.id}`, {
-              completedAt: waitUntil.toISOString()
-            })
-          });
-          memberWrites.set(member.id, transitioned.write);
-          if (transitioned.completed) result.membersCompleted += 1;
-          continue;
-        }
-
-        if (step.action === 'end') {
-          const terminal =
-            step.config.outcome === 'replied'
-              ? 'replied'
-              : step.config.outcome === 'excluded'
-                ? 'excluded'
-                : 'completed';
-          memberWrites.set(member.id, {
-            stepIndex,
-            currentStepId: null,
-            completedStepIds: completedStepIds.includes(step.id)
-              ? [...completedStepIds]
-              : [...completedStepIds, step.id],
-            status: terminal,
-            nextEligibleAt: null,
-            lastActionId: null,
-            variants: null,
-            branchState: branchStatePatch(`end:${step.id}`, {
-              outcome: step.config.outcome,
-              at: nowIso
-            }),
-            updatedAt: nowIso
-          });
-          if (terminal === 'completed') result.membersCompleted += 1;
-          continue;
-        }
-
-        if (step.action === 'condition' || step.action === 'monitor') {
-          const verdict = await evaluateWorkflowCondition(
-            tx,
-            workspaceId,
-            member,
-            step.config.condition,
-            step.id
-          );
-          const branchTarget = (outcome: 'yes' | 'no') =>
-            targetIndexForBranch(
-              executionSteps,
-              outcome === 'yes' ? step.config.yesStepId : step.config.noStepId
-            );
-
-          if (verdict === 'yes' || verdict === 'no') {
-            const transitioned = transitionMember({
-              stepIndex,
-              targetIndex: branchTarget(verdict),
-              steps: executionSteps,
-              completedStepIds,
-              from: now,
-              actionId: null,
-              now,
-              branchState: branchStatePatch(`branch:${step.id}`, { outcome: verdict, at: nowIso })
-            });
-            memberWrites.set(member.id, transitioned.write);
-            if (transitioned.completed) result.membersCompleted += 1;
+            result.membersCompleted += 1;
             continue;
           }
 
-          // An initial connection-status decision is the one condition for which "unknown"
-          // can be resolved by Trevra itself. The probe is filed as a real profile view and
-          // consumes the same budget as any other view.
-          if (
-            step.config.condition.kind === 'connected' ||
-            step.config.condition.kind === 'open_profile'
-          ) {
-            if (!member.profile_url) {
+          if (member.assigned_seat_key && !budgetBySeat.has(member.assigned_seat_key)) {
+            memberWrites.set(
+              member.id,
+              stayOnStep(
+                stepIndex,
+                step.id,
+                completedStepIds,
+                new Date(now.getTime() + 24 * 3_600_000),
+                now,
+                branchStatePatch(`blocked:${step.id}`, {
+                  reason:
+                    'The LinkedIn account assigned to this lead is unavailable. Trevra will not silently reassign an admitted lead to another sender.',
+                  assignedSeatKey: member.assigned_seat_key,
+                  at: nowIso
+                })
+              )
+            );
+            result.membersBlocked += 1;
+            continue;
+          }
+
+          const hasReply = Boolean(
+            member.profile_url && replied.has(targetKey(member.profile_url))
+          );
+          if (hasReply) {
+            if (
+              (step.action === 'condition' || step.action === 'monitor') &&
+              step.config.condition.kind === 'replied'
+            ) {
+              const target = targetIndexForBranch(executionSteps, step.config.yesStepId);
+              const transitioned = transitionMember({
+                stepIndex,
+                targetIndex: target,
+                steps: executionSteps,
+                completedStepIds,
+                from: now,
+                actionId: null,
+                now,
+                branchState: branchStatePatch(`branch:${step.id}`, { outcome: 'yes', at: nowIso })
+              });
+              memberWrites.set(member.id, transitioned.write);
+              if (transitioned.completed) result.membersCompleted += 1;
+            } else {
               memberWrites.set(member.id, {
                 stepIndex,
                 currentStepId: null,
                 completedStepIds,
-                status: 'failed',
+                status: 'replied',
                 nextEligibleAt: null,
                 lastActionId: null,
                 variants: null,
                 branchState: null,
                 updatedAt: nowIso
               });
-              result.membersBlocked += 1;
-              continue;
             }
-            const remaining = budget.get('profile_view') ?? 0;
-            if (remaining <= 0) continue;
-            const plannedFor = scheduleSlot(
-              seat,
-              now,
-              floors.get(senderKey) ?? null,
-              `${member.id}:${step.id}:connection-probe`
-            );
-            if (!plannedFor) {
-              result.membersBlocked += 1;
-              continue;
-            }
-            const written = await recordAction(
-              tx,
-              {
-                workspaceId,
-                seatKey: senderKey,
-                kind: 'profile_view',
-                targetRef: member.profile_url,
-                campaignId: campaign.id,
-                status: 'planned',
-                plannedFor: plannedFor.toISOString(),
-                source: 'campaign',
-                replayScope: `${member.id}:${step.id}:${step.config.condition.kind}-probe`
-              },
-              now
-            );
-            if (!written.duplicate) {
-              await tx
-                .prepare(
-                  `UPDATE linkedin_actions SET campaign_member_id=?,workflow_step_id=?,queue_priority=?,sla_deadline_at=?::timestamptz,channel_metadata_json=?::jsonb
-                 WHERE id=? AND workspace_id=?`
-                )
-                .run(
-                  member.id,
-                  step.id,
-                  queuePriorityForStep(step, stepIndex, now, nowIso),
-                  step.sla
-                    ? new Date(now.getTime() + delayMilliseconds(step.sla)).toISOString()
-                    : null,
-                  JSON.stringify(
-                    step.config.condition.kind === 'connected'
-                      ? { connectionProbe: true }
-                      : { openProfileProbe: true }
-                  ),
-                  written.id,
-                  workspaceId
-                );
-              budget.set('profile_view', remaining - 1);
-              floors.set(senderKey, plannedFor);
-              result.actionsPlanned += 1;
-            }
+            continue;
+          }
+
+          // A/B variants may require different lead fields. Resolve the same
+          // stable member:step variant that execution uses, before the hold gate:
+          // never block a safe arm merely because an unselected arm asks for phone.
+          // Conversely, a missing field in the selected arm must never be sent.
+          const variants =
+            step.action === 'connection_request' ||
+            step.action === 'message' ||
+            step.action === 'inmail' ||
+            step.action === 'email' ||
+            step.action === 'group_message' ||
+            step.action === 'event_message'
+              ? step.config.variants
+              : undefined;
+          const selectedVariant = variants?.length
+            ? (variants.find(
+                (variant) => variant.id === parseVariants(member.assigned_variants)[step.id]
+              ) ?? chooseMessageVariant(variants, `${member.id}:${step.id}`))
+            : null;
+
+          // A removed link only blocks an arm that actually requires the link.
+          if (!bookingLink && stepUsesBookingLink(step, selectedVariant?.id)) {
             memberWrites.set(
               member.id,
               stayOnStep(
                 stepIndex,
                 step.id,
                 completedStepIds,
-                new Date(plannedFor.getTime() + 3_600_000),
-                now
-              )
-            );
-            continue;
-          }
-
-          if (step.action === 'condition') {
-            const transitioned = transitionMember({
-              stepIndex,
-              targetIndex: branchTarget('no'),
-              steps: executionSteps,
-              completedStepIds,
-              from: now,
-              actionId: null,
-              now,
-              branchState: branchStatePatch(`branch:${step.id}`, {
-                outcome: 'no',
-                at: nowIso,
-                reason: 'unknown treated as false by one-time condition'
-              })
-            });
-            memberWrites.set(member.id, transitioned.write);
-            if (transitioned.completed) result.membersCompleted += 1;
-            continue;
-          }
-
-          const state = monitorState(member.branch_state_json, step.id);
-          const startedAt = parseIso(state.startedAt) ?? now;
-          const timeoutAt = new Date(startedAt.getTime() + delayMilliseconds(step.config.timeout));
-          if (now.getTime() >= timeoutAt.getTime()) {
-            const transitioned = transitionMember({
-              stepIndex,
-              targetIndex: branchTarget('no'),
-              steps: executionSteps,
-              completedStepIds,
-              from: now,
-              actionId: null,
-              now,
-              branchState: branchStatePatch(`branch:${step.id}`, {
-                outcome: 'no',
-                at: nowIso,
-                reason: 'monitor timeout'
-              })
-            });
-            memberWrites.set(member.id, transitioned.write);
-            if (transitioned.completed) result.membersCompleted += 1;
-          } else {
-            const pollAt = new Date(
-              Math.min(timeoutAt.getTime(), now.getTime() + step.config.pollEveryMinutes * 60_000)
-            );
-            memberWrites.set(
-              member.id,
-              stayOnStep(
-                stepIndex,
-                step.id,
-                completedStepIds,
-                pollAt,
+                new Date(now.getTime() + 3_600_000),
                 now,
-                state.startedAt
-                  ? null
-                  : branchStatePatch(`monitor:${step.id}`, { startedAt: startedAt.toISOString() })
+                branchStatePatch(`blocked:${step.id}`, {
+                  reason: BOOKING_LINK_MISSING_MESSAGE,
+                  at: nowIso
+                })
               )
             );
+            result.membersBlocked += 1;
+            continue;
           }
-          continue;
-        }
 
-        // Legacy acceptance gate remains valid for old workflows; new graph workflows normally
-        // express the same rule with Monitor(accepted).
-        if (step.action === 'message' && step.config.requiresAcceptedConnection) {
-          const invite = await tx
-            .prepare(
-              `SELECT id,status,TO_CHAR(COALESCE(pending_since,recorded_at) AT TIME ZONE 'UTC', ${UTC_ISO}) AS sent_at
+          const missingVariables = missingRequiredWorkflowVariables(
+            step,
+            lead,
+            selectedVariant?.id
+          );
+          if (missingVariables.length > 0) {
+            memberWrites.set(
+              member.id,
+              stayOnStep(
+                stepIndex,
+                step.id,
+                completedStepIds,
+                new Date(now.getTime() + 3_600_000),
+                now,
+                branchStatePatch(`blocked:${step.id}`, {
+                  reason: `missing_variable:${missingVariables[0]}`,
+                  missingVariables,
+                  at: nowIso
+                })
+              )
+            );
+            result.membersBlocked += 1;
+            continue;
+          }
+
+          // TRV-040: the selected arm's attachment against the rich-content
+          // matrix for this step's channel. A snapshot saved before the matrix
+          // existed can carry content its channel refuses -- an invitation, group
+          // message or campaign email whose file used to be silently left behind
+          // while the text went out. HELD on this step with the matrix's reason:
+          // nothing is planned, nothing is sent, and the attachment is not
+          // stripped from the snapshot.
+          const contentRefusal = selectedVariant
+            ? variantRichContentViolation(step.action, selectedVariant)
+            : null;
+          if (contentRefusal) {
+            memberWrites.set(
+              member.id,
+              stayOnStep(
+                stepIndex,
+                step.id,
+                completedStepIds,
+                new Date(now.getTime() + 3_600_000),
+                now,
+                branchStatePatch(`blocked:${step.id}`, {
+                  reason: contentRefusal.reason,
+                  code: contentRefusal.code,
+                  at: nowIso
+                })
+              )
+            );
+            result.membersBlocked += 1;
+            continue;
+          }
+
+          if (step.action === 'wait') {
+            const waitUntil = new Date(now.getTime() + delayMilliseconds(step.config.duration));
+            const transitioned = transitionMember({
+              stepIndex,
+              targetIndex: nextStepIndex(executionSteps, stepIndex),
+              steps: executionSteps,
+              completedStepIds,
+              from: waitUntil,
+              actionId: null,
+              now,
+              branchState: branchStatePatch(`wait:${step.id}`, {
+                completedAt: waitUntil.toISOString()
+              })
+            });
+            memberWrites.set(member.id, transitioned.write);
+            if (transitioned.completed) result.membersCompleted += 1;
+            continue;
+          }
+
+          if (step.action === 'end') {
+            const terminal =
+              step.config.outcome === 'replied'
+                ? 'replied'
+                : step.config.outcome === 'excluded'
+                  ? 'excluded'
+                  : 'completed';
+            memberWrites.set(member.id, {
+              stepIndex,
+              currentStepId: null,
+              completedStepIds: completedStepIds.includes(step.id)
+                ? [...completedStepIds]
+                : [...completedStepIds, step.id],
+              status: terminal,
+              nextEligibleAt: null,
+              lastActionId: null,
+              variants: null,
+              branchState: branchStatePatch(`end:${step.id}`, {
+                outcome: step.config.outcome,
+                at: nowIso
+              }),
+              updatedAt: nowIso
+            });
+            if (terminal === 'completed') result.membersCompleted += 1;
+            continue;
+          }
+
+          if (step.action === 'condition' || step.action === 'monitor') {
+            const verdict = await evaluateWorkflowCondition(
+              tx,
+              workspaceId,
+              member,
+              step.config.condition,
+              step.id
+            );
+            const branchTarget = (outcome: 'yes' | 'no') =>
+              targetIndexForBranch(
+                executionSteps,
+                outcome === 'yes' ? step.config.yesStepId : step.config.noStepId
+              );
+
+            if (verdict === 'yes' || verdict === 'no') {
+              const transitioned = transitionMember({
+                stepIndex,
+                targetIndex: branchTarget(verdict),
+                steps: executionSteps,
+                completedStepIds,
+                from: now,
+                actionId: null,
+                now,
+                branchState: branchStatePatch(`branch:${step.id}`, { outcome: verdict, at: nowIso })
+              });
+              memberWrites.set(member.id, transitioned.write);
+              if (transitioned.completed) result.membersCompleted += 1;
+              continue;
+            }
+
+            // An initial connection-status decision is the one condition for which "unknown"
+            // can be resolved by Trevra itself. The probe is filed as a real profile view and
+            // consumes the same budget as any other view.
+            if (
+              step.config.condition.kind === 'connected' ||
+              step.config.condition.kind === 'open_profile'
+            ) {
+              if (!member.profile_url) {
+                memberWrites.set(member.id, {
+                  stepIndex,
+                  currentStepId: null,
+                  completedStepIds,
+                  status: 'failed',
+                  nextEligibleAt: null,
+                  lastActionId: null,
+                  variants: null,
+                  branchState: null,
+                  updatedAt: nowIso
+                });
+                result.membersBlocked += 1;
+                continue;
+              }
+              const remaining = budget.get('profile_view') ?? 0;
+              if (remaining <= 0) continue;
+              const plannedFor = scheduleSlot(
+                seat,
+                now,
+                floors.get(senderKey) ?? null,
+                `${member.id}:${step.id}:connection-probe`
+              );
+              if (!plannedFor) {
+                result.membersBlocked += 1;
+                continue;
+              }
+              const written = await recordAction(
+                tx,
+                {
+                  workspaceId,
+                  seatKey: senderKey,
+                  kind: 'profile_view',
+                  targetRef: member.profile_url,
+                  campaignId: campaign.id,
+                  status: 'planned',
+                  plannedFor: plannedFor.toISOString(),
+                  source: 'campaign',
+                  replayScope: `${member.id}:${step.id}:${step.config.condition.kind}-probe`
+                },
+                now
+              );
+              if (!written.duplicate) {
+                await tx
+                  .prepare(
+                    `UPDATE linkedin_actions SET campaign_member_id=?,workflow_step_id=?,queue_priority=?,sla_deadline_at=?::timestamptz,channel_metadata_json=?::jsonb
+                 WHERE id=? AND workspace_id=?`
+                  )
+                  .run(
+                    member.id,
+                    step.id,
+                    queuePriorityForStep(step, stepIndex, now, nowIso),
+                    step.sla
+                      ? new Date(now.getTime() + delayMilliseconds(step.sla)).toISOString()
+                      : null,
+                    JSON.stringify(
+                      step.config.condition.kind === 'connected'
+                        ? { connectionProbe: true }
+                        : { openProfileProbe: true }
+                    ),
+                    written.id,
+                    workspaceId
+                  );
+                budget.set('profile_view', remaining - 1);
+                floors.set(senderKey, plannedFor);
+                result.actionsPlanned += 1;
+              }
+              memberWrites.set(
+                member.id,
+                stayOnStep(
+                  stepIndex,
+                  step.id,
+                  completedStepIds,
+                  new Date(plannedFor.getTime() + 3_600_000),
+                  now
+                )
+              );
+              continue;
+            }
+
+            if (step.action === 'condition') {
+              const transitioned = transitionMember({
+                stepIndex,
+                targetIndex: branchTarget('no'),
+                steps: executionSteps,
+                completedStepIds,
+                from: now,
+                actionId: null,
+                now,
+                branchState: branchStatePatch(`branch:${step.id}`, {
+                  outcome: 'no',
+                  at: nowIso,
+                  reason: 'unknown treated as false by one-time condition'
+                })
+              });
+              memberWrites.set(member.id, transitioned.write);
+              if (transitioned.completed) result.membersCompleted += 1;
+              continue;
+            }
+
+            const state = monitorState(member.branch_state_json, step.id);
+            const startedAt = parseIso(state.startedAt) ?? now;
+            const timeoutAt = new Date(
+              startedAt.getTime() + delayMilliseconds(step.config.timeout)
+            );
+            if (now.getTime() >= timeoutAt.getTime()) {
+              const transitioned = transitionMember({
+                stepIndex,
+                targetIndex: branchTarget('no'),
+                steps: executionSteps,
+                completedStepIds,
+                from: now,
+                actionId: null,
+                now,
+                branchState: branchStatePatch(`branch:${step.id}`, {
+                  outcome: 'no',
+                  at: nowIso,
+                  reason: 'monitor timeout'
+                })
+              });
+              memberWrites.set(member.id, transitioned.write);
+              if (transitioned.completed) result.membersCompleted += 1;
+            } else {
+              const pollAt = new Date(
+                Math.min(timeoutAt.getTime(), now.getTime() + step.config.pollEveryMinutes * 60_000)
+              );
+              memberWrites.set(
+                member.id,
+                stayOnStep(
+                  stepIndex,
+                  step.id,
+                  completedStepIds,
+                  pollAt,
+                  now,
+                  state.startedAt
+                    ? null
+                    : branchStatePatch(`monitor:${step.id}`, { startedAt: startedAt.toISOString() })
+                )
+              );
+            }
+            continue;
+          }
+
+          // Legacy acceptance gate remains valid for old workflows; new graph workflows normally
+          // express the same rule with Monitor(accepted).
+          if (step.action === 'message' && step.config.requiresAcceptedConnection) {
+            const invite = await tx
+              .prepare(
+                `SELECT id,status,TO_CHAR(COALESCE(pending_since,recorded_at) AT TIME ZONE 'UTC', ${UTC_ISO}) AS sent_at
              FROM linkedin_actions WHERE workspace_id=? AND campaign_member_id=? AND kind='invite'
              ORDER BY created_at DESC LIMIT 1`
-            )
-            .get<InviteRow>(workspaceId, member.id);
-          const accepted = invite && ['accepted', 'replied'].includes(invite.status);
-          if (!accepted) {
-            const terminalNegative =
-              invite && ['declined', 'withdrawn', 'skipped'].includes(invite.status);
-            const nextWithdraw = executionSteps
-              .slice(stepIndex + 1)
-              .find(
-                (candidate): candidate is Extract<WorkflowStep, { action: 'withdraw_pending' }> =>
-                  candidate.action === 'withdraw_pending'
+              )
+              .get<InviteRow>(workspaceId, member.id);
+            const accepted = invite && ['accepted', 'replied'].includes(invite.status);
+            if (!accepted) {
+              const terminalNegative =
+                invite && ['declined', 'withdrawn', 'skipped'].includes(invite.status);
+              const nextWithdraw = executionSteps
+                .slice(stepIndex + 1)
+                .find(
+                  (candidate): candidate is Extract<WorkflowStep, { action: 'withdraw_pending' }> =>
+                    candidate.action === 'withdraw_pending'
+                );
+              const sentAt = invite ? parseInstant(invite.sent_at) : null;
+              const staleAt =
+                nextWithdraw && sentAt
+                  ? new Date(sentAt.getTime() + nextWithdraw.config.afterDays * 86_400_000)
+                  : null;
+              const stale = staleAt !== null && now.getTime() >= staleAt.getTime();
+              if (terminalNegative || stale) {
+                const advanced = advanceMember({
+                  stepIndex,
+                  steps: executionSteps,
+                  completedStepIds,
+                  from: now,
+                  actionId: null,
+                  now
+                });
+                memberWrites.set(member.id, advanced.write);
+                if (advanced.completed) result.membersCompleted += 1;
+                continue;
+              }
+              const recheckAt = new Date(now.getTime() + UNSENT_INVITE_RECHECK_MS);
+              const nextCheck =
+                staleAt && staleAt.getTime() < recheckAt.getTime() ? staleAt : recheckAt;
+              memberWrites.set(
+                member.id,
+                stayOnStep(stepIndex, step.id, completedStepIds, nextCheck, now)
               );
-            const sentAt = invite ? parseInstant(invite.sent_at) : null;
-            const staleAt =
-              nextWithdraw && sentAt
-                ? new Date(sentAt.getTime() + nextWithdraw.config.afterDays * 86_400_000)
-                : null;
-            const stale = staleAt !== null && now.getTime() >= staleAt.getTime();
-            if (terminalNegative || stale) {
+              continue;
+            }
+          }
+
+          if (step.action === 'manual_message' || step.action === 'manual_comment') {
+            const template = step.config.suggestedTemplate ?? '';
+            const suggested =
+              template.trim().length > 0 ? renderWorkflowTemplate(template, lead) : null;
+            manualTaskIds.push(id('limt'));
+            manualTaskMemberIds.push(member.id);
+            manualTaskContactIds.push(member.contact_id);
+            manualTaskStepIds.push(step.id);
+            manualTaskBodies.push(suggested);
+            manualTaskKinds.push(step.action === 'manual_comment' ? 'comment' : 'message');
+            manualTaskPostUrls.push(
+              step.action === 'manual_comment' ? (step.config.postUrl ?? null) : null
+            );
+            manualTaskSeatKeys.push(senderKey);
+            memberWrites.set(member.id, {
+              stepIndex,
+              currentStepId: step.id,
+              completedStepIds,
+              status: 'manual',
+              nextEligibleAt: null,
+              lastActionId: null,
+              variants: null,
+              branchState: null,
+              updatedAt: nowIso
+            });
+            continue;
+          }
+
+          if (step.action === 'withdraw_pending') {
+            const outcome = await handleWithdrawStep(tx, {
+              workspaceId,
+              seatKey: senderKey,
+              memberId: member.id,
+              afterDays: step.config.afterDays,
+              now
+            });
+            if (outcome.waitUntil) {
+              memberWrites.set(
+                member.id,
+                stayOnStep(stepIndex, step.id, completedStepIds, outcome.waitUntil, now)
+              );
+              continue;
+            }
+            const advanced = advanceMember({
+              stepIndex,
+              steps: executionSteps,
+              completedStepIds,
+              from: now,
+              actionId: null,
+              now
+            });
+            memberWrites.set(member.id, advanced.write);
+            if (advanced.completed) result.membersCompleted += 1;
+            continue;
+          }
+
+          if (step.action === 'add_tag' || step.action === 'remove_tag') {
+            const contact = await tx
+              .prepare(
+                `SELECT tags_json FROM linkedin_lead_contacts WHERE workspace_id=? AND id=? FOR UPDATE`
+              )
+              .get<{ tags_json: unknown }>(workspaceId, member.contact_id);
+            const tags = new Set(parseStringArray(contact?.tags_json));
+            if (step.action === 'add_tag') tags.add(step.config.tag);
+            else tags.delete(step.config.tag);
+            await tx
+              .prepare(
+                `UPDATE linkedin_lead_contacts SET tags_json=?::jsonb,updated_at=? WHERE workspace_id=? AND id=?`
+              )
+              .run(JSON.stringify([...tags]), nowIso, workspaceId, member.contact_id);
+            const advanced = advanceMember({
+              stepIndex,
+              steps: executionSteps,
+              completedStepIds,
+              from: now,
+              actionId: null,
+              now
+            });
+            memberWrites.set(member.id, advanced.write);
+            if (advanced.completed) result.membersCompleted += 1;
+            continue;
+          }
+
+          if (step.action === 'email' || step.action === 'find_email') {
+            const existing = await tx
+              .prepare(
+                `SELECT id,status,outcome_known,external_ref,
+                      TO_CHAR(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS completed_at
+               FROM linkedin_campaign_channel_actions
+               WHERE workspace_id=? AND member_id=? AND workflow_step_id=?
+               ORDER BY created_at DESC LIMIT 1`
+              )
+              .get<{
+                id: string;
+                status: string;
+                outcome_known: boolean;
+                external_ref: string | null;
+                completed_at: string | null;
+              }>(workspaceId, member.id, step.id);
+            if (existing) {
+              if (existing.status === 'unknown') {
+                memberWrites.set(
+                  member.id,
+                  stayOnStep(
+                    stepIndex,
+                    step.id,
+                    completedStepIds,
+                    new Date(now.getTime() + 24 * 3_600_000),
+                    now
+                  )
+                );
+              } else if (existing.status === 'planned' || existing.status === 'claimed') {
+                memberWrites.set(
+                  member.id,
+                  stayOnStep(
+                    stepIndex,
+                    step.id,
+                    completedStepIds,
+                    new Date(now.getTime() + 5 * 60_000),
+                    now
+                  )
+                );
+              } else if (
+                existing.status === 'sent' ||
+                (existing.status === 'failed' && existing.outcome_known)
+              ) {
+                const success = existing.status === 'sent';
+                const found =
+                  step.action === 'find_email' &&
+                  success &&
+                  typeof existing.external_ref === 'string' &&
+                  existing.external_ref.startsWith('email:') &&
+                  existing.external_ref !== 'email:not-found';
+                const advanced = advanceMember({
+                  stepIndex,
+                  steps: executionSteps,
+                  completedStepIds,
+                  from: parseIso(existing.completed_at) ?? now,
+                  actionId: null,
+                  now,
+                  branchState: branchStatePatch(`external:${step.action}_success`, success)
+                });
+                memberWrites.set(member.id, {
+                  ...advanced.write,
+                  branchState: JSON.stringify({
+                    [`external:${step.action}_success`]: success,
+                    ...(step.action === 'find_email'
+                      ? { 'external:email_found': found, 'external:email_available': found }
+                      : {}),
+                    ...(step.action === 'email' && success ? { 'external:email_sent': true } : {})
+                  })
+                });
+                if (advanced.completed) result.membersCompleted += 1;
+              }
+              continue;
+            }
+
+            if (step.action === 'email' && (!member.email || !member.email.trim())) {
               const advanced = advanceMember({
                 stepIndex,
                 steps: executionSteps,
@@ -2003,295 +2193,67 @@ async function planManagedCampaigns(db: Db, workspaceId: string, now: Date): Pro
                 actionId: null,
                 now
               });
-              memberWrites.set(member.id, advanced.write);
+              memberWrites.set(member.id, {
+                ...advanced.write,
+                branchState: branchStatePatch('external:email_available', false)
+              });
               if (advanced.completed) result.membersCompleted += 1;
               continue;
             }
-            const recheckAt = new Date(now.getTime() + UNSENT_INVITE_RECHECK_MS);
-            const nextCheck =
-              staleAt && staleAt.getTime() < recheckAt.getTime() ? staleAt : recheckAt;
-            memberWrites.set(
-              member.id,
-              stayOnStep(stepIndex, step.id, completedStepIds, nextCheck, now)
-            );
-            continue;
-          }
-        }
 
-        if (step.action === 'manual_message' || step.action === 'manual_comment') {
-          const template = step.config.suggestedTemplate ?? '';
-          const suggested =
-            template.trim().length > 0 ? renderWorkflowTemplate(template, lead) : null;
-          manualTaskIds.push(id('limt'));
-          manualTaskMemberIds.push(member.id);
-          manualTaskContactIds.push(member.contact_id);
-          manualTaskStepIds.push(step.id);
-          manualTaskBodies.push(suggested);
-          manualTaskKinds.push(step.action === 'manual_comment' ? 'comment' : 'message');
-          manualTaskPostUrls.push(
-            step.action === 'manual_comment' ? (step.config.postUrl ?? null) : null
-          );
-          manualTaskSeatKeys.push(senderKey);
-          memberWrites.set(member.id, {
-            stepIndex,
-            currentStepId: step.id,
-            completedStepIds,
-            status: 'manual',
-            nextEligibleAt: null,
-            lastActionId: null,
-            variants: null,
-            branchState: null,
-            updatedAt: nowIso
-          });
-          continue;
-        }
-
-        if (step.action === 'withdraw_pending') {
-          const outcome = await handleWithdrawStep(tx, {
-            workspaceId,
-            seatKey: senderKey,
-            memberId: member.id,
-            afterDays: step.config.afterDays,
-            now
-          });
-          if (outcome.waitUntil) {
-            memberWrites.set(
-              member.id,
-              stayOnStep(stepIndex, step.id, completedStepIds, outcome.waitUntil, now)
-            );
-            continue;
-          }
-          const advanced = advanceMember({
-            stepIndex,
-            steps: executionSteps,
-            completedStepIds,
-            from: now,
-            actionId: null,
-            now
-          });
-          memberWrites.set(member.id, advanced.write);
-          if (advanced.completed) result.membersCompleted += 1;
-          continue;
-        }
-
-        if (step.action === 'add_tag' || step.action === 'remove_tag') {
-          const contact = await tx
-            .prepare(
-              `SELECT tags_json FROM linkedin_lead_contacts WHERE workspace_id=? AND id=? FOR UPDATE`
-            )
-            .get<{ tags_json: unknown }>(workspaceId, member.contact_id);
-          const tags = new Set(parseStringArray(contact?.tags_json));
-          if (step.action === 'add_tag') tags.add(step.config.tag);
-          else tags.delete(step.config.tag);
-          await tx
-            .prepare(
-              `UPDATE linkedin_lead_contacts SET tags_json=?::jsonb,updated_at=? WHERE workspace_id=? AND id=?`
-            )
-            .run(JSON.stringify([...tags]), nowIso, workspaceId, member.contact_id);
-          const advanced = advanceMember({
-            stepIndex,
-            steps: executionSteps,
-            completedStepIds,
-            from: now,
-            actionId: null,
-            now
-          });
-          memberWrites.set(member.id, advanced.write);
-          if (advanced.completed) result.membersCompleted += 1;
-          continue;
-        }
-
-        if (step.action === 'email' || step.action === 'find_email') {
-          const existing = await tx
-            .prepare(
-              `SELECT id,status,outcome_known,external_ref,
-                      TO_CHAR(completed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS completed_at
-               FROM linkedin_campaign_channel_actions
-               WHERE workspace_id=? AND member_id=? AND workflow_step_id=?
-               ORDER BY created_at DESC LIMIT 1`
-            )
-            .get<{
-              id: string;
-              status: string;
-              outcome_known: boolean;
-              external_ref: string | null;
-              completed_at: string | null;
-            }>(workspaceId, member.id, step.id);
-          if (existing) {
-            if (existing.status === 'unknown') {
-              memberWrites.set(
-                member.id,
-                stayOnStep(
-                  stepIndex,
-                  step.id,
-                  completedStepIds,
-                  new Date(now.getTime() + 24 * 3_600_000),
-                  now
-                )
-              );
-            } else if (existing.status === 'planned' || existing.status === 'claimed') {
-              memberWrites.set(
-                member.id,
-                stayOnStep(
-                  stepIndex,
-                  step.id,
-                  completedStepIds,
-                  new Date(now.getTime() + 5 * 60_000),
-                  now
-                )
-              );
-            } else if (
-              existing.status === 'sent' ||
-              (existing.status === 'failed' && existing.outcome_known)
-            ) {
-              const success = existing.status === 'sent';
-              const found =
-                step.action === 'find_email' &&
-                success &&
-                typeof existing.external_ref === 'string' &&
-                existing.external_ref.startsWith('email:') &&
-                existing.external_ref !== 'email:not-found';
-              const advanced = advanceMember({
-                stepIndex,
-                steps: executionSteps,
-                completedStepIds,
-                from: parseIso(existing.completed_at) ?? now,
-                actionId: null,
-                now,
-                branchState: branchStatePatch(`external:${step.action}_success`, success)
-              });
-              memberWrites.set(member.id, {
-                ...advanced.write,
-                branchState: JSON.stringify({
-                  [`external:${step.action}_success`]: success,
-                  ...(step.action === 'find_email'
-                    ? { 'external:email_found': found, 'external:email_available': found }
-                    : {}),
-                  ...(step.action === 'email' && success ? { 'external:email_sent': true } : {})
-                })
-              });
-              if (advanced.completed) result.membersCompleted += 1;
+            let payload: Record<string, unknown>;
+            let variantId: string | null = null;
+            if (step.action === 'email') {
+              const assigned = parseVariants(member.assigned_variants)[step.id];
+              const variant =
+                step.config.variants.find((candidate) => candidate.id === assigned) ??
+                chooseMessageVariant(step.config.variants, `${member.id}:${step.id}`);
+              variantId = variant.id;
+              payload = {
+                recipient: member.email,
+                subject: renderWorkflowTemplate(step.config.subject, lead),
+                body: renderWorkflowTemplate(variant.body, lead),
+                threaded: step.config.threaded,
+                tracking: step.config.tracking
+              };
+            } else {
+              payload = {
+                providerId: step.config.providerId ?? null,
+                refresh: step.config.refresh
+              };
             }
-            continue;
-          }
-
-          if (step.action === 'email' && (!member.email || !member.email.trim())) {
-            const advanced = advanceMember({
-              stepIndex,
-              steps: executionSteps,
-              completedStepIds,
-              from: now,
-              actionId: null,
-              now
-            });
-            memberWrites.set(member.id, {
-              ...advanced.write,
-              branchState: branchStatePatch('external:email_available', false)
-            });
-            if (advanced.completed) result.membersCompleted += 1;
-            continue;
-          }
-
-          let payload: Record<string, unknown>;
-          let variantId: string | null = null;
-          if (step.action === 'email') {
-            const assigned = parseVariants(member.assigned_variants)[step.id];
-            const variant =
-              step.config.variants.find((candidate) => candidate.id === assigned) ??
-              chooseMessageVariant(step.config.variants, `${member.id}:${step.id}`);
-            variantId = variant.id;
-            payload = {
-              recipient: member.email,
-              subject: renderWorkflowTemplate(step.config.subject, lead),
-              body: renderWorkflowTemplate(variant.body, lead),
-              threaded: step.config.threaded,
-              tracking: step.config.tracking
-            };
-          } else {
-            payload = { providerId: step.config.providerId ?? null, refresh: step.config.refresh };
-          }
-          const mailboxMap = parseJsonObject(campaign.mailbox_assignments_json);
-          const connectionId =
-            step.action === 'email' && typeof mailboxMap[senderKey] === 'string'
-              ? String(mailboxMap[senderKey])
-              : null;
-          const channelId = id('licha');
-          const idempotencyKey = createHash('sha256')
-            .update(`${workspaceId}:${campaign.id}:${member.id}:${step.id}`)
-            .digest('hex');
-          await tx
-            .prepare(
-              `INSERT INTO linkedin_campaign_channel_actions (
+            const mailboxMap = parseJsonObject(campaign.mailbox_assignments_json);
+            const connectionId =
+              step.action === 'email' && typeof mailboxMap[senderKey] === 'string'
+                ? String(mailboxMap[senderKey])
+                : null;
+            const channelId = id('licha');
+            const idempotencyKey = createHash('sha256')
+              .update(`${workspaceId}:${campaign.id}:${member.id}:${step.id}`)
+              .digest('hex');
+            await tx
+              .prepare(
+                `INSERT INTO linkedin_campaign_channel_actions (
                  id,workspace_id,campaign_id,member_id,contact_id,workflow_step_id,kind,status,planned_for,payload_json,variant_id,idempotency_key,connection_id,created_at,updated_at
                ) VALUES (?,?,?,?,?,?,?,'planned',?::timestamptz,?::jsonb,?,?,?,?::timestamptz,?::timestamptz)
                ON CONFLICT (workspace_id,idempotency_key) DO NOTHING`
-            )
-            .run(
-              channelId,
-              workspaceId,
-              campaign.id,
-              member.id,
-              member.contact_id,
-              step.id,
-              step.action,
-              nowIso,
-              JSON.stringify(payload),
-              variantId,
-              idempotencyKey,
-              connectionId,
-              nowIso,
-              nowIso
-            );
-          memberWrites.set(member.id, {
-            ...stayOnStep(
-              stepIndex,
-              step.id,
-              completedStepIds,
-              new Date(now.getTime() + 5 * 60_000),
-              now
-            ),
-            variants: variantId ? JSON.stringify({ [step.id]: variantId }) : null
-          });
-          continue;
-        }
-
-        const ledgerKind = ledgerKindForStep(step);
-        const budgetKind = budgetKindForStep(step);
-        if (!ledgerKind || !budgetKind) continue;
-
-        // Browser actions are outcome-driven. A planned row keeps the member on
-        // this exact workflow node until the worker settles it; a settled row
-        // left behind by a worker crash is enough evidence to advance here.
-        const existingAction = await tx
-          .prepare(
-            `SELECT id,status,failure_kind,
-                    TO_CHAR(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS recorded_at
-             FROM linkedin_actions
-             WHERE workspace_id=? AND campaign_member_id=? AND workflow_step_id=? AND kind=?
-             ORDER BY created_at DESC LIMIT 1`
-          )
-          .get<{
-            id: string;
-            status: LinkedInActionStatus;
-            failure_kind: string | null;
-            recorded_at: string | null;
-          }>(workspaceId, member.id, step.id, ledgerKind);
-        if (existingAction) {
-          if (
-            SETTLED_WORKFLOW_ACTION_STATUSES.has(existingAction.status) &&
-            !(existingAction.status === 'skipped' && existingAction.failure_kind)
-          ) {
-            const advanced = advanceMember({
-              stepIndex,
-              steps: executionSteps,
-              completedStepIds,
-              from: parseIso(existingAction.recorded_at) ?? now,
-              actionId: existingAction.id,
-              now
-            });
-            memberWrites.set(member.id, advanced.write);
-            if (advanced.completed) result.membersCompleted += 1;
-          } else {
+              )
+              .run(
+                channelId,
+                workspaceId,
+                campaign.id,
+                member.id,
+                member.contact_id,
+                step.id,
+                step.action,
+                nowIso,
+                JSON.stringify(payload),
+                variantId,
+                idempotencyKey,
+                connectionId,
+                nowIso,
+                nowIso
+              );
             memberWrites.set(member.id, {
               ...stayOnStep(
                 stepIndex,
@@ -2300,221 +2262,273 @@ async function planManagedCampaigns(db: Db, workspaceId: string, now: Date): Pro
                 new Date(now.getTime() + 5 * 60_000),
                 now
               ),
-              lastActionId: existingAction.id
+              variants: variantId ? JSON.stringify({ [step.id]: variantId }) : null
             });
+            continue;
           }
-          continue;
-        }
 
-        if (!member.profile_url) {
-          memberWrites.set(member.id, {
-            stepIndex,
-            currentStepId: null,
-            completedStepIds,
-            status: 'failed',
-            nextEligibleAt: null,
-            lastActionId: null,
-            variants: null,
-            branchState: null,
-            updatedAt: nowIso
-          });
-          result.membersBlocked += 1;
-          continue;
-        }
+          const ledgerKind = ledgerKindForStep(step);
+          const budgetKind = budgetKindForStep(step);
+          if (!ledgerKind || !budgetKind) continue;
 
-        if (ledgerKind === 'inmail' && seat.capabilities.inmail !== 'available') {
-          memberWrites.set(
-            member.id,
-            stayOnStep(
-              stepIndex,
-              step.id,
-              completedStepIds,
-              new Date(now.getTime() + 24 * 3_600_000),
-              now,
-              branchStatePatch(`blocked:${step.id}`, {
-                reason: `InMail capability is ${seat.capabilities.inmail}.`,
-                at: nowIso
-              })
+          // Browser actions are outcome-driven. A planned row keeps the member on
+          // this exact workflow node until the worker settles it; a settled row
+          // left behind by a worker crash is enough evidence to advance here.
+          const existingAction = await tx
+            .prepare(
+              `SELECT id,status,failure_kind,
+                    TO_CHAR(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS recorded_at
+             FROM linkedin_actions
+             WHERE workspace_id=? AND campaign_member_id=? AND workflow_step_id=? AND kind=?
+             ORDER BY created_at DESC LIMIT 1`
             )
-          );
-          result.membersBlocked += 1;
-          continue;
-        }
+            .get<{
+              id: string;
+              status: LinkedInActionStatus;
+              failure_kind: string | null;
+              recorded_at: string | null;
+            }>(workspaceId, member.id, step.id, ledgerKind);
+          if (existingAction) {
+            if (
+              SETTLED_WORKFLOW_ACTION_STATUSES.has(existingAction.status) &&
+              !(existingAction.status === 'skipped' && existingAction.failure_kind)
+            ) {
+              const advanced = advanceMember({
+                stepIndex,
+                steps: executionSteps,
+                completedStepIds,
+                from: parseIso(existingAction.recorded_at) ?? now,
+                actionId: existingAction.id,
+                now
+              });
+              memberWrites.set(member.id, advanced.write);
+              if (advanced.completed) result.membersCompleted += 1;
+            } else {
+              memberWrites.set(member.id, {
+                ...stayOnStep(
+                  stepIndex,
+                  step.id,
+                  completedStepIds,
+                  new Date(now.getTime() + 5 * 60_000),
+                  now
+                ),
+                lastActionId: existingAction.id
+              });
+            }
+            continue;
+          }
 
-        const remaining = budget.get(budgetKind) ?? 0;
-        if (remaining <= 0) continue;
+          if (!member.profile_url) {
+            memberWrites.set(member.id, {
+              stepIndex,
+              currentStepId: null,
+              completedStepIds,
+              status: 'failed',
+              nextEligibleAt: null,
+              lastActionId: null,
+              variants: null,
+              branchState: null,
+              updatedAt: nowIso
+            });
+            result.membersBlocked += 1;
+            continue;
+          }
 
-        let variantId: string | null = null;
-        let body: string | null = null;
-        let subject: string | null = null;
-        let attachment: Record<string, unknown> | null = null;
-        if (step.action === 'connection_request') {
-          if (step.config.variants && step.config.variants.length > 0) {
+          if (ledgerKind === 'inmail' && seat.capabilities.inmail !== 'available') {
+            memberWrites.set(
+              member.id,
+              stayOnStep(
+                stepIndex,
+                step.id,
+                completedStepIds,
+                new Date(now.getTime() + 24 * 3_600_000),
+                now,
+                branchStatePatch(`blocked:${step.id}`, {
+                  reason: `InMail capability is ${seat.capabilities.inmail}.`,
+                  at: nowIso
+                })
+              )
+            );
+            result.membersBlocked += 1;
+            continue;
+          }
+
+          const remaining = budget.get(budgetKind) ?? 0;
+          if (remaining <= 0) continue;
+
+          let variantId: string | null = null;
+          let body: string | null = null;
+          let subject: string | null = null;
+          let attachment: Record<string, unknown> | null = null;
+          if (step.action === 'connection_request') {
+            if (step.config.variants && step.config.variants.length > 0) {
+              const assigned = parseVariants(member.assigned_variants)[step.id];
+              const variant =
+                step.config.variants.find((candidate) => candidate.id === assigned) ??
+                chooseMessageVariant(step.config.variants, `${member.id}:${step.id}`);
+              variantId = variant.id;
+              body =
+                variant.body.trim().length > 0 ? renderWorkflowTemplate(variant.body, lead) : null;
+            } else {
+              const template = step.config.message ?? '';
+              body = template.trim().length > 0 ? renderWorkflowTemplate(template, lead) : null;
+            }
+          } else if (
+            step.action === 'message' ||
+            step.action === 'inmail' ||
+            step.action === 'group_message' ||
+            step.action === 'event_message'
+          ) {
             const assigned = parseVariants(member.assigned_variants)[step.id];
             const variant =
               step.config.variants.find((candidate) => candidate.id === assigned) ??
               chooseMessageVariant(step.config.variants, `${member.id}:${step.id}`);
             variantId = variant.id;
-            body =
-              variant.body.trim().length > 0 ? renderWorkflowTemplate(variant.body, lead) : null;
-          } else {
-            const template = step.config.message ?? '';
-            body = template.trim().length > 0 ? renderWorkflowTemplate(template, lead) : null;
+            body = renderWorkflowTemplate(variant.body, lead);
+            if (step.action === 'inmail')
+              subject = renderWorkflowTemplate(step.config.subject, lead);
+            if (variant.attachmentUrl)
+              attachment = {
+                url: variant.attachmentUrl,
+                name: variant.attachmentName ?? null,
+                mediaKind: variant.mediaKind ?? 'file'
+              };
           }
-        } else if (
-          step.action === 'message' ||
-          step.action === 'inmail' ||
-          step.action === 'group_message' ||
-          step.action === 'event_message'
-        ) {
-          const assigned = parseVariants(member.assigned_variants)[step.id];
-          const variant =
-            step.config.variants.find((candidate) => candidate.id === assigned) ??
-            chooseMessageVariant(step.config.variants, `${member.id}:${step.id}`);
-          variantId = variant.id;
-          body = renderWorkflowTemplate(variant.body, lead);
-          if (step.action === 'inmail') subject = renderWorkflowTemplate(step.config.subject, lead);
-          if (variant.attachmentUrl)
-            attachment = {
-              url: variant.attachmentUrl,
-              name: variant.attachmentName ?? null,
-              mediaKind: variant.mediaKind ?? 'file'
-            };
-        }
 
-        const plannedFor = scheduleSlot(
-          seat,
-          now,
-          floors.get(senderKey) ?? null,
-          `${member.id}:${step.id}`
-        );
-        if (!plannedFor) {
-          result.membersBlocked += 1;
-          continue;
-        }
-        const written = await recordAction(
-          tx,
-          {
-            workspaceId,
-            seatKey: senderKey,
-            kind: ledgerKind,
-            targetRef: member.profile_url,
-            campaignId: campaign.id,
-            status: 'planned',
-            plannedFor: plannedFor.toISOString(),
-            source: 'campaign',
-            replayScope: `${member.id}:${step.id}`
-          },
-          now
-        );
-        if (!written.duplicate) {
-          await tx
-            .prepare(
-              `UPDATE linkedin_actions SET body=?,subject=?,campaign_member_id=?,workflow_step_id=?,variant_id=?,queue_priority=?,sla_deadline_at=?::timestamptz,attachment_json=?::jsonb,channel_metadata_json=?::jsonb
-             WHERE id=? AND workspace_id=?`
-            )
-            .run(
-              body,
-              subject,
-              member.id,
-              step.id,
-              variantId,
-              queuePriorityForStep(step, stepIndex, now, plannedFor.toISOString()),
-              step.sla
-                ? new Date(plannedFor.getTime() + delayMilliseconds(step.sla)).toISOString()
-                : null,
-              attachment ? JSON.stringify(attachment) : null,
-              JSON.stringify(
-                step.action === 'endorse_skills'
-                  ? // A workflow saved before the 3-skill cap still sends at most 3.
-                    { maxSkills: Math.min(step.config.maxSkills, MAX_ENDORSE_SKILLS) }
-                  : step.action === 'inmail'
-                    ? {
-                        allowPaid:
-                          step.config.allowPaid &&
-                          (paidInmailRemainingBySeat.get(senderKey) ?? 0) > 0,
-                        paidCreditCapRemaining: paidInmailRemainingBySeat.get(senderKey) ?? 0
-                      }
-                    : step.action === 'follow_company' ||
-                        step.action === 'like_company_post' ||
-                        step.action === 'invite_to_follow_company'
-                      ? { companyUrl: step.config.companyUrl }
-                      : step.action === 'invite_to_event' || step.action === 'event_message'
-                        ? { eventUrl: step.config.eventUrl }
-                        : step.action === 'invite_to_group' || step.action === 'group_message'
-                          ? { groupUrl: step.config.groupUrl }
-                          : {}
-              ),
-              written.id,
-              workspaceId
-            );
-          result.actionsPlanned += 1;
-          budget.set(budgetKind, remaining - 1);
-          floors.set(senderKey, plannedFor);
-        }
-
-        memberWrites.set(member.id, {
-          ...stayOnStep(
-            stepIndex,
-            step.id,
-            completedStepIds,
-            new Date(plannedFor.getTime() + 5 * 60_000),
+          const plannedFor = scheduleSlot(
+            seat,
+            now,
+            floors.get(senderKey) ?? null,
+            `${member.id}:${step.id}`
+          );
+          if (!plannedFor) {
+            result.membersBlocked += 1;
+            continue;
+          }
+          const written = await recordAction(
+            tx,
+            {
+              workspaceId,
+              seatKey: senderKey,
+              kind: ledgerKind,
+              targetRef: member.profile_url,
+              campaignId: campaign.id,
+              status: 'planned',
+              plannedFor: plannedFor.toISOString(),
+              source: 'campaign',
+              replayScope: `${member.id}:${step.id}`
+            },
             now
-          ),
-          lastActionId: written.id,
-          variants: variantId === null ? null : JSON.stringify({ [step.id]: variantId })
-        });
-      }
+          );
+          if (!written.duplicate) {
+            await tx
+              .prepare(
+                `UPDATE linkedin_actions SET body=?,subject=?,campaign_member_id=?,workflow_step_id=?,variant_id=?,queue_priority=?,sla_deadline_at=?::timestamptz,attachment_json=?::jsonb,channel_metadata_json=?::jsonb
+             WHERE id=? AND workspace_id=?`
+              )
+              .run(
+                body,
+                subject,
+                member.id,
+                step.id,
+                variantId,
+                queuePriorityForStep(step, stepIndex, now, plannedFor.toISOString()),
+                step.sla
+                  ? new Date(plannedFor.getTime() + delayMilliseconds(step.sla)).toISOString()
+                  : null,
+                attachment ? JSON.stringify(attachment) : null,
+                JSON.stringify(
+                  step.action === 'endorse_skills'
+                    ? // A workflow saved before the 3-skill cap still sends at most 3.
+                      { maxSkills: Math.min(step.config.maxSkills, MAX_ENDORSE_SKILLS) }
+                    : step.action === 'inmail'
+                      ? {
+                          allowPaid:
+                            step.config.allowPaid &&
+                            (paidInmailRemainingBySeat.get(senderKey) ?? 0) > 0,
+                          paidCreditCapRemaining: paidInmailRemainingBySeat.get(senderKey) ?? 0
+                        }
+                      : step.action === 'follow_company' ||
+                          step.action === 'like_company_post' ||
+                          step.action === 'invite_to_follow_company'
+                        ? { companyUrl: step.config.companyUrl }
+                        : step.action === 'invite_to_event' || step.action === 'event_message'
+                          ? { eventUrl: step.config.eventUrl }
+                          : step.action === 'invite_to_group' || step.action === 'group_message'
+                            ? { groupUrl: step.config.groupUrl }
+                            : {}
+                ),
+                written.id,
+                workspaceId
+              );
+            result.actionsPlanned += 1;
+            budget.set(budgetKind, remaining - 1);
+            floors.set(senderKey, plannedFor);
+          }
 
-      if (manualTaskIds.length > 0) {
-        const inserted = await tx
-          .prepare(
-            `INSERT INTO linkedin_manual_tasks (
+          memberWrites.set(member.id, {
+            ...stayOnStep(
+              stepIndex,
+              step.id,
+              completedStepIds,
+              new Date(plannedFor.getTime() + 5 * 60_000),
+              now
+            ),
+            lastActionId: written.id,
+            variants: variantId === null ? null : JSON.stringify({ [step.id]: variantId })
+          });
+        }
+
+        if (manualTaskIds.length > 0) {
+          const inserted = await tx
+            .prepare(
+              `INSERT INTO linkedin_manual_tasks (
              id,workspace_id,campaign_id,member_id,contact_id,seat_key,workflow_step_id,suggested_body,task_kind,post_url,status,created_at
            ) SELECT * FROM unnest(
              ?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::timestamptz[]
            ) ON CONFLICT DO NOTHING RETURNING id`
-          )
-          .all<{ id: string }>(
-            manualTaskIds,
-            manualTaskIds.map(() => workspaceId),
-            manualTaskIds.map(() => campaign.id),
-            manualTaskMemberIds,
-            manualTaskContactIds,
-            manualTaskSeatKeys,
-            manualTaskStepIds,
-            manualTaskBodies,
-            manualTaskKinds,
-            manualTaskPostUrls,
-            manualTaskIds.map(() => 'pending'),
-            manualTaskIds.map(() => now.toISOString())
-          );
-        result.manualTasksCreated += inserted.length;
-      }
-      await flushMemberWrites(tx, workspaceId, memberWrites);
-    });
+            )
+            .all<{ id: string }>(
+              manualTaskIds,
+              manualTaskIds.map(() => workspaceId),
+              manualTaskIds.map(() => campaign.id),
+              manualTaskMemberIds,
+              manualTaskContactIds,
+              manualTaskSeatKeys,
+              manualTaskStepIds,
+              manualTaskBodies,
+              manualTaskKinds,
+              manualTaskPostUrls,
+              manualTaskIds.map(() => 'pending'),
+              manualTaskIds.map(() => now.toISOString())
+            );
+          result.manualTasksCreated += inserted.length;
+        }
+        await flushMemberWrites(tx, workspaceId, memberWrites);
+      });
 
-    if (result.actionsPlanned > actionsBeforeCampaign) {
-      await db
-        .prepare(
-          `UPDATE linkedin_campaigns SET last_planned_at=?::timestamptz,updated_at=?::timestamptz
+      if (result.actionsPlanned > actionsBeforeCampaign) {
+        await db
+          .prepare(
+            `UPDATE linkedin_campaigns SET last_planned_at=?::timestamptz,updated_at=?::timestamptz
            WHERE workspace_id=? AND id=?`
-        )
-        .run(now.toISOString(), now.toISOString(), workspaceId, campaign.id);
-    }
+          )
+          .run(now.toISOString(), now.toISOString(), workspaceId, campaign.id);
+      }
 
-    const live = await db
-      .prepare(
-        `SELECT COUNT(*)::int AS total FROM linkedin_campaign_members WHERE workspace_id=? AND campaign_id=? AND status = ANY(?::text[])`
-      )
-      .get<{ total: number }>(workspaceId, campaign.id, [...LIVE_MEMBER_STATUSES]);
-    if ((live?.total ?? 0) === 0) {
-      await db
+      const live = await db
         .prepare(
-          `UPDATE linkedin_campaigns SET status='completed',updated_at=? WHERE workspace_id=? AND id=? AND status='running'`
+          `SELECT COUNT(*)::int AS total FROM linkedin_campaign_members WHERE workspace_id=? AND campaign_id=? AND status = ANY(?::text[])`
         )
-        .run(now.toISOString(), workspaceId, campaign.id);
-    }
+        .get<{ total: number }>(workspaceId, campaign.id, [...LIVE_MEMBER_STATUSES]);
+      if ((live?.total ?? 0) === 0) {
+        await db
+          .prepare(
+            `UPDATE linkedin_campaigns SET status='completed',updated_at=? WHERE workspace_id=? AND id=? AND status='running'`
+          )
+          .run(now.toISOString(), workspaceId, campaign.id);
+      }
+    });
   }
   return result;
 }

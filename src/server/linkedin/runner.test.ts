@@ -2991,3 +2991,95 @@ describe('one tick, several members, several branches', () => {
     );
   });
 });
+
+it('correlates campaign-specific planning and caps concurrent trace claims per activation', async () => {
+  const { traceFixture } = await import('../../../test-support/run-trace.js');
+  const { observeCampaign, PLAN_BUDGET, CHANNEL_BUDGET } = await import('../campaign-trace.js');
+  const { verifyRun } = await import('../run-trace.js');
+  const f = await traceFixture();
+  try {
+    const workflow = await saveWorkflow(
+      db,
+      {
+        workspaceId: WORKSPACE,
+        name: 'Trace planner',
+        steps: [
+          {
+            id: 'invite',
+            action: 'connection_request',
+            delayBefore: { amount: 0, unit: 'hours' },
+            config: {}
+          }
+        ]
+      },
+      NOW
+    );
+    const list = await seededList('Trace leads', [
+      { first: 'Private', last: 'Person', company: 'Acme', slug: 'trace-private-person' }
+    ]);
+    const first = await f.t.observe('http.campaign', () =>
+      runningCampaign(list, workflow.id, 'Private campaign')
+    );
+    const otherList = await seededList('Other leads', [
+      { first: 'Other', last: 'Person', company: 'Acme', slug: 'trace-other-person' }
+    ]);
+    const second = await f.t.observe('http.campaign', () =>
+      runningCampaign(otherList, workflow.id, 'Other campaign')
+    );
+    const diag = (campaign: string) =>
+      db
+        .prepare(
+          'SELECT envelope,plan_remaining,channel_remaining FROM linkedin_campaign_diagnostics WHERE campaign_id=?'
+        )
+        .get<{ envelope: string; plan_remaining: number; channel_remaining: number }>(campaign);
+    const original = (await diag(first))!;
+    const secondOriginal = (await diag(second))!;
+    expect(original.plan_remaining).toBe(PLAN_BUDGET);
+    const firstParent = verifyRun('campaign', WORKSPACE, first, original.envelope)!;
+    const secondParent = verifyRun('campaign', WORKSPACE, second, secondOriginal.envelope)!;
+    expect(firstParent.traceId).not.toBe(secondParent.traceId);
+    expect(verifyRun('campaign', WORKSPACE, second, original.envelope)).toBeUndefined();
+    await f.t.observe('http.campaign', () => startManagedCampaign(db, WORKSPACE, first, NOW));
+    expect(await diag(first)).toEqual(original);
+    await runManagedCampaigns(db, WORKSPACE, NOW);
+    expect((await diag(first))!.plan_remaining).toBe(PLAN_BUDGET - 1);
+    expect((await diag(second))!.plan_remaining).toBe(PLAN_BUDGET - 1);
+    await observeCampaign(db, 'wrong-workspace', first, 'plan', async () => 0);
+    expect((await diag(first))!.plan_remaining).toBe(PLAN_BUDGET - 1);
+    await Promise.all(
+      Array.from({ length: 8 }, () => observeCampaign(db, WORKSPACE, first, 'plan', async () => 1))
+    );
+    expect((await diag(first))!.plan_remaining).toBe(0);
+    expect((await diag(first))!.channel_remaining).toBe(CHANNEL_BUDGET);
+    expect((await diag(second))!.plan_remaining).toBe(PLAN_BUDGET - 1);
+    const spans = await f.spans();
+    const plans = spans.filter((s: any) => s.name === 'worker.campaign.plan');
+    expect(
+      plans.filter(
+        (s: any) => s.parentSpanId === firstParent.spanId && s.traceId === firstParent.traceId
+      )
+    ).toHaveLength(PLAN_BUDGET);
+    expect(
+      plans.filter(
+        (s: any) => s.parentSpanId === secondParent.spanId && s.traceId === secondParent.traceId
+      )
+    ).toHaveLength(1);
+    expect(plans.every((s: any) => s.kind === 5)).toBe(true);
+    expect(plans.filter((s: any) => !s.parentSpanId)).toHaveLength(6);
+    expect(JSON.stringify(f.received)).not.toContain('trace-private-person');
+    expect(JSON.stringify(f.received)).not.toContain(original.envelope);
+    await pauseManagedCampaign(db, WORKSPACE, first, NOW);
+    await f.t.observe('http.campaign', () => startManagedCampaign(db, WORKSPACE, first, NOW));
+    expect((await diag(first))!.plan_remaining).toBe(PLAN_BUDGET);
+    expect((await diag(first))!.envelope).not.toBe(original.envelope);
+    await db
+      .prepare(
+        "UPDATE linkedin_campaign_diagnostics SET expires_at=NOW()-INTERVAL '1 second' WHERE campaign_id=?"
+      )
+      .run(first);
+    await observeCampaign(db, WORKSPACE, first, 'plan', async () => 1);
+    expect((await diag(first))!.plan_remaining).toBe(PLAN_BUDGET);
+  } finally {
+    await f.close();
+  }
+});
